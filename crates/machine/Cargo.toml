@@ -1,0 +1,17 @@
+[package]
+name = "lembas-machine"
+description = "An MCP server that reads this machine's /proc and answers in a few lines."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+lembas-core = { workspace = true }
+rmcp = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+schemars = { workspace = true }
+# Safe wrappers over the syscalls this crate needs, so this crate has no unsafe of its own.
+rustix = { version = "1", features = ["fs"] }

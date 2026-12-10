@@ -1,0 +1,17 @@
+[package]
+name = "lembas-net"
+description = "An MCP server that answers what a name or a host publishes, in a few lines."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+lembas-core = { workspace = true }
+rmcp = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+schemars = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }

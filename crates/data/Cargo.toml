@@ -1,0 +1,10 @@
+[package]
+name = "lembas-data"
+description = "An MCP server that profiles a table and answers with its shape, not its rows."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+lembas-core = { workspace = true }
