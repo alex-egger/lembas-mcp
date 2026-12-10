@@ -16,12 +16,6 @@ tools that can answer.
       Stubbed.
 - [ ] A byte ceiling for `disk` and `sockets`. They cap rows only, so one long mount
       point or process name can push an answer past what `top_processes` allows.
-- [ ] Round `cpu_share_pct` in `top_processes`. `cpu_usage` and battery health are
-      rounded to one decimal; this one still serializes as `50.48192771084337`.
-- [ ] Fix the window race in `top_processes`. Two calls in flight at once both see no
-      previous sample, so both report cumulative CPU instead of a window. Send two
-      `tools/call` requests back to back to reproduce it. Holding the mutex across the
-      read and the replace should settle it.
 - [ ] `netdev`: per-interface counters from `/proc/net/dev`, windowed the same way.
 - [ ] Per-process detail: `/proc/<pid>/status`, limits, open file count, cgroup.
 

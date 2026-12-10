@@ -64,7 +64,7 @@ shell column is raw stdout from the command a person would reach for.
 | `sockets` | 3251 | `ss -lntup` | 2774 |
 | `machine_info` | 323 | `uname -a` + ten DMI fields | 213 |
 | `load` | 124 | `uptime; nproc` | 67 |
-| `top_processes` | 1029 | `ps -eo pid,comm,pcpu,rss --sort=-pcpu \| head -11` | 395 |
+| `top_processes` | 1012 | `ps -eo pid,comm,pcpu,rss --sort=-pcpu \| head -11` | 395 |
 
 Four of the nine come out smaller than the shell equivalent. Five do not.
 
@@ -131,8 +131,8 @@ Work in progress. `lembas-machine` is the part that works.
 | `lembas-net` | `http_headers`, plus stubs for `dns`, `tls` and `rdap` | 0 |
 
 The stubs are typed and documented but deliberately not registered, so `tools/list`
-only ever shows tools that can answer. What is planned next, and two known bugs, are
-written down in [TODOS.md](TODOS.md).
+only ever shows tools that can answer. What is planned next is written down in
+[TODOS.md](TODOS.md).
 
 ## Running one
 

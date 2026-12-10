@@ -70,6 +70,18 @@ impl Machine {
             last: Arc::new(Mutex::new(None)),
         }
     }
+
+    /// Take a sample and hand back the previous one, under a single lock.
+    ///
+    /// Sampling inside the lock is the point. Sampling outside it lets two calls in
+    /// flight at once hand each other samples taken microseconds apart, or a sample
+    /// from after the call's own, and a window like that means nothing.
+    fn swap_sample(&self, sample: impl FnOnce() -> Sample) -> (Sample, Option<Sample>) {
+        let mut guard = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let now = sample();
+        let previous = guard.replace(now.clone());
+        (now, previous)
+    }
 }
 
 /// One process, as the answer carries it.
@@ -305,13 +317,8 @@ listed. Read-only: reads /proc and nothing else.",
         Parameters(args): Parameters<TopProcessesArgs>,
     ) -> Result<Json<TopProcesses>, ErrorData> {
         let limit = args.limit.unwrap_or(10).clamp(1, 50);
-        let now = proc::sample();
+        let (now, previous) = self.swap_sample(proc::sample);
         let sampled = now.procs.len();
-
-        let previous = {
-            let mut guard = self.last.lock().unwrap_or_else(|e| e.into_inner());
-            guard.replace(now.clone())
-        };
 
         let (window, candidates) = match previous {
             Some(prev) => {
@@ -332,7 +339,7 @@ listed. Read-only: reads /proc and nothing else.",
                         cpu_share_pct: Some(if total == 0 {
                             0.0
                         } else {
-                            100.0 * delta as f64 / total as f64
+                            round1(100.0 * delta as f64 / total as f64)
                         }),
                         rss_bytes: p.rss_bytes,
                     });
@@ -340,7 +347,7 @@ listed. Read-only: reads /proc and nothing else.",
                 rows.sort_by_key(|row| std::cmp::Reverse(row.cpu_ticks));
                 (
                     Window {
-                        seconds: Some(now.at.duration_since(prev.at).as_secs_f64()),
+                        seconds: Some(now.at.saturating_duration_since(prev.at).as_secs_f64()),
                         cpu_ticks: Some(total),
                     },
                     rows,
@@ -803,3 +810,85 @@ machine_info. No shell, no network, nothing written.",
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::{Machine, round1};
+    use crate::proc::Sample;
+
+    fn fake_sample() -> Sample {
+        Sample {
+            at: Instant::now(),
+            total_ticks: 0,
+            procs: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn rounds_a_share_to_one_decimal() {
+        assert_eq!(round1(50.481_927_710_843_37), 50.5);
+        assert_eq!(round1(83.333_333_333_333_33), 83.3);
+        assert_eq!(round1(0.0), 0.0);
+        assert_eq!(round1(100.0), 100.0);
+    }
+
+    /// Two calls in flight at once. The first samples and then waits for the second to
+    /// store before storing itself, which is the order that used to hand the first call a
+    /// sample from its own future. With sampling inside the lock the second cannot store
+    /// until the first lets go, so the wait times out and the order is the safe one.
+    #[test]
+    fn a_call_is_never_handed_a_sample_from_its_own_future() {
+        let machine = Machine::new();
+        let (a_sampled_tx, a_sampled_rx) = mpsc::channel::<()>();
+        let (b_stored_tx, b_stored_rx) = mpsc::channel::<()>();
+
+        let first = {
+            let machine = machine.clone();
+            thread::spawn(move || {
+                machine.swap_sample(|| {
+                    let sample = fake_sample();
+                    a_sampled_tx.send(()).expect("the second call is waiting");
+                    let _ = b_stored_rx.recv_timeout(Duration::from_millis(200));
+                    sample
+                })
+            })
+        };
+
+        let second = {
+            let machine = machine.clone();
+            thread::spawn(move || {
+                a_sampled_rx.recv().expect("the first call sampled");
+                let result = machine.swap_sample(fake_sample);
+                let _ = b_stored_tx.send(());
+                result
+            })
+        };
+
+        let results = [
+            first.join().expect("the first call finished"),
+            second.join().expect("the second call finished"),
+        ];
+
+        for (now, previous) in &results {
+            if let Some(previous) = previous {
+                assert!(
+                    previous.at < now.at,
+                    "a call was handed a sample taken after its own"
+                );
+            }
+        }
+
+        assert_eq!(
+            results
+                .iter()
+                .filter(|(_, previous)| previous.is_none())
+                .count(),
+            1,
+            "exactly one call in a burst has no window"
+        );
+    }
+}
