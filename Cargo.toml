@@ -6,6 +6,7 @@ members = ["crates/core", "crates/machine", "crates/data", "crates/net"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
+repository = "https://github.com/alex-egger/lembas-mcp"
 license = "MIT"
 
 [workspace.dependencies]
@@ -16,6 +17,7 @@ tokio = { version = "1", features = [
   "macros",
   "io-std",
   "net",
+  "time",
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

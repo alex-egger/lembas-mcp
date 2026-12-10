@@ -1,12 +1,16 @@
 //! What this machine is doing, in as few bytes as the question allows.
 //!
-//! Everything here is read straight from `/proc` and `/proc/net`. There is no shell, no
-//! subprocess and no parsing of another program's output, so there is no command to inject
-//! into and no output to be surprised by. Every tool is read-only and says so.
+//! Everything here is read straight from `/proc`, `/proc/net` and `/sys`. There is no
+//! shell, no subprocess and no parsing of another program's output, so there is no command
+//! to inject into and no output to be surprised by. Every tool is read-only and says so.
 //!
 //! Results are typed rather than text. A tool returns a struct, rmcp derives its JSON
 //! Schema, and the host can read the shape of the answer before it asks for one.
 
+pub mod battery;
+pub mod cpuinfo;
+pub mod cpustat;
+pub mod dmi;
 pub mod loadavg;
 pub mod meminfo;
 pub mod mounts;
@@ -26,6 +30,10 @@ use rmcp::{
 };
 use serde::Serialize;
 
+use crate::battery::Battery;
+use crate::cpuinfo::CpuInfo;
+use crate::cpustat::{CpuRow, CpuTimes, CpuUsage};
+use crate::dmi::Dmi;
 use crate::loadavg::Load;
 use crate::meminfo::Memory;
 use crate::mounts::Mount;
@@ -38,6 +46,8 @@ const MAX_BYTES: usize = 2_000;
 const MAX_MOUNTS: usize = 20;
 /// Most sockets a `sockets` answer may carry.
 const MAX_SOCKETS: usize = 40;
+/// Most processors a `cpu_usage` answer may list separately.
+const MAX_CPU_ROWS: usize = 32;
 
 /// The server. It keeps the previous sample so a call can report a window rather than a
 /// lifetime total; that is the difference between a useful answer and a `ps` dump.
@@ -145,6 +155,66 @@ pub struct SocketsArgs {
         description = "Read every /proc/<pid>/fd to find which process owns each socket. Slow on a busy machine. Defaults to true."
     )]
     pub trace_owners: Option<bool>,
+}
+
+/// The answer to `batteries`.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct Batteries {
+    /// Every battery the kernel exposes, in name order. Empty on a machine with none.
+    pub batteries: Vec<Battery>,
+    /// How many entries `/sys/class/power_supply` held, batteries or not. Null when the
+    /// directory could not be read, which is what tells "no battery" from "no answer".
+    pub power_supplies: Option<usize>,
+}
+
+/// The arguments to `cpu_info`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct CpuInfoArgs {
+    #[schemars(
+        description = "Include the processors' capability flags, capped at 32. Defaults to false; how many flags there are is always reported."
+    )]
+    pub flags: Option<bool>,
+}
+
+/// The arguments to `cpu_usage`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct CpuUsageArgs {
+    #[schemars(
+        description = "How long to measure over, in milliseconds, 50 to 2000. Defaults to 250."
+    )]
+    pub window_ms: Option<u64>,
+    #[schemars(
+        description = "List every processor separately, busiest first. Defaults to true; false gives a one-number answer."
+    )]
+    pub per_cpu: Option<bool>,
+}
+
+/// The answer to `machine_info`.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct MachineInfo {
+    /// The kernel's release, such as `6.8.0-arch1-1`.
+    pub kernel: Option<String>,
+    /// The machine's architecture, such as `x86_64`.
+    pub arch: Option<String>,
+    #[serde(flatten)]
+    pub dmi: Dmi,
+}
+
+/// One decimal place is what a percentage needs to be read, and a third of the bytes of
+/// a full float.
+fn round1(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
+}
+
+/// What the kernel says it is. `uname` is a syscall rather than a file, but rustix wraps
+/// it, so this crate still has no unsafe of its own.
+fn kernel_and_arch() -> (Option<String>, Option<String>) {
+    let info = rustix::system::uname();
+    let text = |value: &std::ffi::CStr| {
+        let value = value.to_string_lossy().into_owned();
+        (!value.is_empty()).then_some(value)
+    };
+    (text(info.release()), text(info.machine()))
 }
 
 #[tool_router]
@@ -450,6 +520,168 @@ plus every UDP socket. Read-only: reads /proc/net and /proc/<pid>/fd.",
             omitted: fitted.dropped,
         }))
     }
+
+    #[tool(
+        name = "cpu_info",
+        description = "What this machine's processors are: model, vendor, how many logical \
+processors and how many physical cores, the clock range and the cache size. Capability \
+flags are left out unless asked for, capped at 32, with the rest counted. Read-only: \
+reads /proc/cpuinfo and nothing else.",
+        annotations(
+            title = "Processors",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn cpu_info(
+        &self,
+        Parameters(args): Parameters<CpuInfoArgs>,
+    ) -> Result<Json<CpuInfo>, ErrorData> {
+        let text = fs::read_to_string("/proc/cpuinfo").map_err(|e| {
+            ErrorData::internal_error(format!("could not read /proc/cpuinfo: {e}"), None)
+        })?;
+        let info = cpuinfo::parse(&text);
+        if info.logical_cpus == 0 {
+            return Err(ErrorData::internal_error(
+                "/proc/cpuinfo listed no processors",
+                None,
+            ));
+        }
+        Ok(Json(if args.flags.unwrap_or(false) {
+            info
+        } else {
+            cpuinfo::without_flags(info)
+        }))
+    }
+
+    #[tool(
+        name = "cpu_usage",
+        description = "How busy this machine's processors were over a window this tool \
+measures itself, as a percentage of the time that passed, so the answer is a rate rather \
+than an average since boot. Every processor is listed busiest first by default. Read-only: \
+reads /proc/stat twice, once either side of the window.",
+        annotations(
+            title = "CPU usage over a window",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    pub async fn cpu_usage(
+        &self,
+        Parameters(args): Parameters<CpuUsageArgs>,
+    ) -> Result<Json<CpuUsage>, ErrorData> {
+        let window_ms = args.window_ms.unwrap_or(250).clamp(50, 2_000);
+        let per_cpu = args.per_cpu.unwrap_or(true);
+
+        let read = || {
+            fs::read_to_string("/proc/stat").map_err(|e| {
+                ErrorData::internal_error(format!("could not read /proc/stat: {e}"), None)
+            })
+        };
+        let before = read()?;
+        tokio::time::sleep(std::time::Duration::from_millis(window_ms)).await;
+        let after = read()?;
+
+        let first = cpustat::parse(&before);
+        let second = cpustat::parse(&after);
+
+        let aggregate = |rows: &[(String, CpuTimes)]| {
+            rows.iter()
+                .find(|(name, _)| name == "cpu")
+                .map(|(_, times)| *times)
+        };
+        let overall = match (aggregate(&first), aggregate(&second)) {
+            (Some(a), Some(b)) => cpustat::usage_between(&a, &b),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            ErrorData::internal_error(
+                "/proc/stat carried no aggregate cpu line, or no time passed in the window",
+                None,
+            )
+        })?;
+
+        let mut rows: Vec<CpuRow> = Vec::new();
+        if per_cpu {
+            for (name, now) in &second {
+                let Some(index) = name
+                    .strip_prefix("cpu")
+                    .and_then(|digits| digits.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                let Some((_, earlier)) = first.iter().find(|(other, _)| other == name) else {
+                    continue;
+                };
+                // A processor with no elapsed time is left out rather than reported as idle.
+                let Some(busy_pct) = cpustat::usage_between(earlier, now) else {
+                    continue;
+                };
+                rows.push(CpuRow {
+                    cpu: index,
+                    busy_pct: round1(busy_pct),
+                });
+            }
+            rows.sort_by(|a, b| b.busy_pct.total_cmp(&a.busy_pct).then(a.cpu.cmp(&b.cpu)));
+        }
+
+        let fitted = fit_rows(rows, Budget::rows(MAX_CPU_ROWS));
+
+        Ok(Json(CpuUsage {
+            window_ms,
+            overall_pct: round1(overall),
+            cpus: fitted.kept,
+            omitted: fitted.dropped,
+        }))
+    }
+
+    #[tool(
+        name = "batteries",
+        description = "Every battery this machine has: charge, status, cycle count, and how \
+much of its design capacity is left, which is what battery health means. An empty list \
+means the kernel exposes no battery, which is normal on a desktop. Read-only: reads \
+/sys/class/power_supply and nothing else.",
+        annotations(
+            title = "Battery health",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    pub async fn batteries(&self) -> Result<Json<Batteries>, ErrorData> {
+        Ok(Json(Batteries {
+            batteries: battery::read_all(),
+            power_supplies: battery::count_supplies(),
+        }))
+    }
+
+    #[tool(
+        name = "machine_info",
+        description = "What this machine is: the kernel it runs, its architecture, and what \
+the firmware says about it — vendor, product, board, chassis and BIOS. Serial numbers, \
+UUIDs and the hostname are deliberately never read. Read-only: asks the kernel for its \
+release and reads /sys/devices/virtual/dmi/id.",
+        annotations(
+            title = "Machine and firmware",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn machine_info(&self) -> Result<Json<MachineInfo>, ErrorData> {
+        let (kernel, arch) = kernel_and_arch();
+        Ok(Json(MachineInfo {
+            kernel,
+            arch,
+            dmi: dmi::read(),
+        }))
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -461,8 +693,9 @@ impl ServerHandler for Machine {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "What this machine is doing, read from /proc. Five read-only tools: \
-top_processes, memory, load, disk and sockets. No shell, no network, nothing written.",
+                "What this machine is and is doing, read from /proc and /sys. Nine read-only \
+tools: top_processes, memory, load, disk, sockets, cpu_info, cpu_usage, batteries and \
+machine_info. No shell, no network, nothing written.",
             )
     }
 }

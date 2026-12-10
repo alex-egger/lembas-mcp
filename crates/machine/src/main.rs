@@ -7,8 +7,8 @@ use rmcp::{ServiceExt, transport::io};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Every tool here reads /proc. Say so at startup rather than serving five tools that
-    // all fail on a system that does not have one.
+    // Every tool here reads /proc or /sys. Say so at startup rather than serving nine
+    // tools that all fail on a system that does not have them.
     if !std::path::Path::new("/proc/meminfo").exists() {
         return Err(
             "lembas-machine reads /proc, which this system does not have; it is Linux only".into(),

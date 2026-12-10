@@ -1,6 +1,6 @@
 # lembas
 
-[![ci](https://github.com/alex-egger/lembas/actions/workflows/ci.yml/badge.svg)](https://github.com/alex-egger/lembas/actions/workflows/ci.yml)
+[![ci](https://github.com/alex-egger/lembas-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/alex-egger/lembas-mcp/actions/workflows/ci.yml)
 
 Small, dense MCP servers in Rust.
 
@@ -28,7 +28,7 @@ Two properties, and every server keeps both:
 
 ```
 crates/core      lembas-core     the output budget, shared; no dependencies
-crates/machine   lembas-machine  this machine's /proc, windowed between calls
+crates/machine   lembas-machine  this machine's /proc and /sys, windowed between calls
 crates/data      lembas-data     a table's shape, not its rows          (not built yet)
 crates/net       lembas-net      what a host publishes over HTTP
 ```
@@ -38,8 +38,8 @@ crates/net       lembas-net      what a host publishes over HTTP
 
 ## lembas-machine
 
-Linux only. Every tool reads `/proc`, and the server refuses to start on a system that
-does not have one rather than serving five tools that all fail.
+Linux only. Every tool reads `/proc` or `/sys`; the server refuses to start on a system
+without `/proc` rather than serving nine tools that all fail.
 
 | tool | answers |
 | --- | --- |
@@ -48,13 +48,22 @@ does not have one rather than serving five tools that all fail.
 | `load` | the one, five and fifteen minute averages, running tasks, uptime and CPU count |
 | `disk` | the mounted filesystems that hold data, largest first, with how full each is |
 | `sockets` | listening and UDP sockets, with the process that owns each where it can be found |
+| `cpu_info` | what the processors are: model, vendor, threads, cores, clock and cache; flags on request, capped and counted |
+| `cpu_usage` | how busy each processor was over a window the tool measures itself, busiest first |
+| `batteries` | every battery's charge, status, cycle count and remaining design capacity |
+| `machine_info` | kernel, architecture and firmware: vendor, product, board, chassis and BIOS |
+
+`cpu_usage` waits out its own window, so the answer is a rate rather than an average since
+boot, and it can be asked for a single number instead of a row per processor. `batteries`
+and `machine_info` are the two tools that read `/sys`. `machine_info` never reads a serial
+number, a UUID or the hostname: those identify a machine rather than describe it.
 
 ## Status
 
 | crate | state | tests |
 | --- | --- | --- |
 | `lembas-core` | row and line ceilings, middle truncation | 10 |
-| `lembas-machine` | five tools over `/proc` and `/proc/net` | 25 |
+| `lembas-machine` | nine tools over `/proc`, `/proc/net` and `/sys` | 50 |
 | `lembas-data` | placeholder: intended tools written down | 0 |
 | `lembas-net` | `http_headers`; DNS, TLS and RDAP still to come | 0 |
 
@@ -81,11 +90,12 @@ Tagged pushes build a release binary; see `.github/workflows/release.yml`.
   default provider. It is kept because it builds with a C compiler alone.
 - Releases cover x86_64 Linux only. aarch64 needs a cross toolchain and has not been
   set up yet.
+- `disk` and `sockets` cap rows but not bytes, so one long mount point or process name
+  can push an answer past the ceiling `top_processes` keeps.
 
 ## Before publishing
 
-- Set `repository` in the workspace manifest once the GitHub repo exists. The badge at
-  the top of this file assumes `github.com/alex-egger/lembas`.
+- `repository` is set in the workspace manifest and the badge points at the real repo.
 - `rmcp` is pinned to `=3.11.0` so a build is reproducible while the SDK moves.
 
 ## Licence
