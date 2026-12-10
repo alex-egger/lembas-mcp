@@ -9,3 +9,6 @@ repository.workspace = true
 
 [dependencies]
 lembas-core = { workspace = true }
+rmcp = { workspace = true }
+serde = { workspace = true }
+schemars = { workspace = true }

@@ -5,41 +5,85 @@
 Small, dense MCP servers in Rust.
 
 Waybread is packed for a long road: a little of it goes a long way. These servers are
-built the same way. A tool result is read by a model, so it should carry the answer and
-not the haystack it was found in.
+built the same way, because of who reads the answer.
 
-Two properties, and every server keeps both:
+Linux only for now. Every tool reads `/proc` or `/sys`, and the server refuses to
+start on a system without `/proc` rather than serving nine tools that all fail.
 
-1. **Few bytes.** A result is budgeted, and when something is left out the result says
-   what and how much. Nothing is dropped silently.
-2. **Nothing but the machine.** Where it can, a server reads the kernel's own files
-   rather than running a command, so there is no shell to inject into and no output to
-   be surprised by. Tools are read-only and declare it.
+## Why this exists
 
-## Typed all the way through
+A tool result is not printed for a person with a scrollbar. It goes into a context
+window, and every byte of it is budget the model cannot spend on the question it was
+asked. Most MCP servers return whatever the program underneath them printed (a `ps`
+table, a `df` listing, a JSON blob from an API) and leave the model to work out which
+part is the answer.
 
-- Arguments are a struct deriving `Deserialize` and `JsonSchema`; rmcp turns that into
-  the tool's `inputSchema` and checks what arrives against it.
-- Answers are a struct too, returned as `Json<T>`, so the tool publishes an
-  `outputSchema` and the host knows the shape before it asks.
-- Failures are `ErrorData`, not a panic and not a sentence in a result.
+`lembas-machine` treats the answer as the product instead.
 
-## Layout
+Every answer has a ceiling, and says what it left out. This machine's processors have
+166 capability flags; `cpu_info` returns 32 of them and reports the other 134 as
+omitted. A model that needs the rest can ask for it.
 
-```
-crates/core      lembas-core     the output budget, shared; no dependencies
-crates/machine   lembas-machine  this machine's /proc and /sys, windowed between calls
-crates/data      lembas-data     a table's shape, not its rows          (not built yet)
-crates/net       lembas-net      what a host publishes over HTTP
-```
+No tool runs a command or spawns a process. Each one reads `/proc`, `/proc/net` or
+`/sys`, or asks the kernel directly, so there is nothing to inject into, no output
+format to be surprised by, and no dependency on whether `ps` or `df` happen to be
+installed.
 
-`net` is the only crate that leaves the machine, and it says so: its tools set
-`open_world_hint = true` where every other tool here sets it false.
+Arguments and answers are both structs. rmcp turns the argument struct into the tool's
+`inputSchema` and checks what arrives against it. The answer comes back as `Json<T>`,
+so the tool publishes an `outputSchema` too, and a host knows the shape before it
+asks. Errors are `ErrorData`, not a panic and not a sentence buried in a result.
 
-## lembas-machine
+## What it will not do
 
-Linux only. Every tool reads `/proc` or `/sys`; the server refuses to start on a system
-without `/proc` rather than serving nine tools that all fail.
+There is no `Command`, no `exec` and no write path in the crate, which makes
+read-only a property of the code rather than a promise. Every tool declares
+`readOnlyHint` as well, so a host can see it.
+
+`machine_info` reports the kernel release, the architecture, and what the firmware says
+about the vendor, product, board, chassis and BIOS. It does not read a serial number, a
+UUID or the hostname. An MCP server is a new path into a model's context, and machine
+identifiers are exactly what you would not want travelling through it. A test fails if
+anyone adds one of those fields to the read list.
+
+`lembas-machine` opens no socket. The only crate that leaves the machine is
+`lembas-net`, and its tools set `open_world_hint = true` so a host can tell.
+
+## What an answer costs
+
+Measured on a 24-thread laptop over stdio, default arguments, one response each. The
+shell column is raw stdout from the command a person would reach for.
+
+| tool | answer | the usual way to ask | its bytes |
+| --- | --- | --- | --- |
+| `cpu_info` | 236 | `lscpu` | 3996 |
+| `batteries` | 313 | `upower -i …` | 1059 |
+| `cpu_usage`, one number | 58 | `vmstat 1 2 \| tail -1` | 84 |
+| `disk` | 880 | `df -h` | 1051 |
+| `memory` | 224 | `free -b` | 207 |
+| `sockets` | 3251 | `ss -lntup` | 2774 |
+| `machine_info` | 323 | `uname -a` + ten DMI fields | 213 |
+| `load` | 124 | `uptime; nproc` | 67 |
+| `top_processes` | 1029 | `ps -eo pid,comm,pcpu,rss --sort=-pcpu \| head -11` | 395 |
+
+Four of the nine come out smaller than the shell equivalent. Five do not.
+
+Where the source is big, the answer is a small fraction of it: `/proc/cpuinfo` is 46 KB
+on this machine and `lscpu` is 4 KB, while `cpu_info` is 236 bytes. Where a shell
+already answers in a line or two, this is no smaller and sometimes larger. `free -b` is
+207 bytes against 224 for `memory`; `uptime; nproc` is 67 against 124 for `load`.
+
+So the budget is not an attempt to beat a well-chosen command. It is there so that an
+answer cannot grow without the model being told what it lost, and so that the same
+answer comes back on a machine where `free` is missing or is busybox.
+
+The sizes for `top_processes`, `disk` and `sockets` move with the machine's state.
+Per-CPU `cpu_usage` is left out of the table because `mpstat` is not installed here
+to compare it against; it is 702 bytes for 24 processors. Over the wire an answer costs
+two to three times its own size, because rmcp sends it twice, once as text and once as
+`structuredContent`. `memory` is 224 bytes of answer inside a 574-byte JSON-RPC line.
+
+## The tools
 
 | tool | answers |
 | --- | --- |
@@ -53,19 +97,42 @@ without `/proc` rather than serving nine tools that all fail.
 | `batteries` | every battery's charge, status, cycle count and remaining design capacity |
 | `machine_info` | kernel, architecture and firmware: vendor, product, board, chassis and BIOS |
 
-`cpu_usage` waits out its own window, so the answer is a rate rather than an average since
-boot, and it can be asked for a single number instead of a row per processor. `batteries`
-and `machine_info` are the two tools that read `/sys`. `machine_info` never reads a serial
-number, a UUID or the hostname: those identify a machine rather than describe it.
+`top_processes` measures since the previous call rather than since boot, which is the
+difference between a useful answer and a `ps` dump. The first call has no window and
+says so. `cpu_usage` waits out its own window for the same reason, and can be asked for
+a single number instead of a row per processor. `batteries` and `machine_info` are the
+two tools that read `/sys`.
+
+## Where this is useful
+
+An agent that has to answer "why is this box slow", "what is this machine" or "is the
+disk full" on a machine where you cannot install a Python runtime, cannot reach a
+package index, and would not let a model run `sh -c` even if you could. One static
+binary, no runtime, no network.
+
+## Layout
+
+```
+crates/core      lembas-core     the output budget, shared; no dependencies
+crates/machine   lembas-machine  this machine's /proc and /sys, windowed between calls
+crates/data      lembas-data     a table's shape, not its rows          (not built yet)
+crates/net       lembas-net      what a host publishes over HTTP        (one tool, unproven)
+```
 
 ## Status
+
+Work in progress. `lembas-machine` is the part that works.
 
 | crate | state | tests |
 | --- | --- | --- |
 | `lembas-core` | row and line ceilings, middle truncation | 10 |
-| `lembas-machine` | nine tools over `/proc`, `/proc/net` and `/sys` | 50 |
-| `lembas-data` | placeholder: intended tools written down | 0 |
-| `lembas-net` | `http_headers`; DNS, TLS and RDAP still to come | 0 |
+| `lembas-machine` | nine tools over `/proc`, `/proc/net` and `/sys`, plus three stubs | 50 |
+| `lembas-data` | stubs for `profile`, `head` and `select`; no server yet | 0 |
+| `lembas-net` | `http_headers`, plus stubs for `dns`, `tls` and `rdap` | 0 |
+
+The stubs are typed and documented but deliberately not registered, so `tools/list`
+only ever shows tools that can answer. What is planned next, and two known bugs, are
+written down in [TODOS.md](TODOS.md).
 
 ## Running one
 
@@ -79,10 +146,15 @@ Then point a host at the binary over stdio. For Claude Code:
 claude mcp add --scope project machine -- "$PWD/target/release/lembas-machine"
 ```
 
-Tagged pushes build a release binary; see `.github/workflows/release.yml`.
+There is nothing else to install: no runtime, no dependency beyond the C library, no
+configuration file, no arguments. `rmcp` is pinned to `=3.11.0` so a build is
+reproducible while the SDK moves. Tagged pushes build a release binary; see
+`.github/workflows/release.yml`.
 
 ## Known gaps
 
+- `disk` and `sockets` cap rows but not bytes, so one long mount point or process name
+  can push an answer past the ceiling `top_processes` keeps.
 - `lembas-net` does not yet refuse loopback or private addresses, so a model can point
   it at anything the machine can reach. Treat it as a tool for hosts you would let a
   person curl.
@@ -90,13 +162,6 @@ Tagged pushes build a release binary; see `.github/workflows/release.yml`.
   default provider. It is kept because it builds with a C compiler alone.
 - Releases cover x86_64 Linux only. aarch64 needs a cross toolchain and has not been
   set up yet.
-- `disk` and `sockets` cap rows but not bytes, so one long mount point or process name
-  can push an answer past the ceiling `top_processes` keeps.
-
-## Before publishing
-
-- `repository` is set in the workspace manifest and the badge points at the real repo.
-- `rmcp` is pinned to `=3.11.0` so a build is reproducible while the SDK moves.
 
 ## Licence
 

@@ -200,6 +200,73 @@ pub struct MachineInfo {
     pub dmi: Dmi,
 }
 
+/// One resource's stall figures, as `/proc/pressure/<resource>` reports them.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct Stall {
+    /// `cpu`, `memory` or `io`.
+    pub resource: String,
+    /// Share of the last ten seconds in which at least one task was stalled.
+    pub some_avg10: f64,
+    /// The same over the last minute.
+    pub some_avg60: f64,
+    /// Share of the last ten seconds in which every task was stalled. The kernel does
+    /// not report this for the CPU.
+    pub full_avg10: Option<f64>,
+}
+
+/// The answer `pressure` will return.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct Pressure {
+    pub stalls: Vec<Stall>,
+    /// How many resources were left out to keep the answer small.
+    pub omitted: usize,
+}
+
+/// One block device's counters over the window.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct DeviceIo {
+    pub device: String,
+    pub reads: u64,
+    pub writes: u64,
+    pub read_bytes: u64,
+    pub written_bytes: u64,
+    /// Milliseconds this device spent doing I/O.
+    pub io_ms: u64,
+}
+
+/// The answer `disk_io` will return.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct DiskIo {
+    /// Seconds since the previous call. Null on the first call.
+    pub window_seconds: Option<f64>,
+    /// Busiest device first.
+    pub devices: Vec<DeviceIo>,
+    /// How many devices were left out to keep the answer small.
+    pub omitted: usize,
+}
+
+/// One thermal zone.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct ThermalZone {
+    /// The kernel's name for it, such as `thermal_zone0`.
+    pub name: String,
+    /// What it measures, where the firmware says, such as `x86_pkg_temp`.
+    pub kind: Option<String>,
+    /// Degrees Celsius.
+    pub celsius: f64,
+    /// Where the kernel starts throttling, where it says.
+    pub trip_celsius: Option<f64>,
+}
+
+/// The answer `thermal` will return.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct Thermal {
+    /// Hottest zone first.
+    pub zones: Vec<ThermalZone>,
+    /// How many zones were left out to keep the answer small.
+    pub omitted: usize,
+}
+
 /// One decimal place is what a percentage needs to be read, and a third of the bytes of
 /// a full float.
 fn round1(value: f64) -> f64 {
@@ -684,6 +751,42 @@ release and reads /sys/devices/virtual/dmi/id.",
     }
 }
 
+/// Planned tools. The answer types are settled and the signatures will not change, but
+/// none of these is registered: a host must never be offered a tool that cannot answer.
+/// Implementing one means filling in the body and moving it under `#[tool_router]`.
+impl Machine {
+    /// How much of the last ten seconds and the last minute this machine spent stalled
+    /// waiting for a resource, which is what slow usually means when the load is high
+    /// and the processors are idle.
+    ///
+    /// Will read `/proc/pressure/{cpu,memory,io}`. The kernel reports no `full` line for
+    /// the CPU, so that field stays absent rather than becoming a zero.
+    pub async fn pressure(&self) -> Result<Json<Pressure>, ErrorData> {
+        Err(not_implemented("pressure"))
+    }
+
+    /// Per-device block I/O, as a rate over the window since the previous call.
+    ///
+    /// Will read `/proc/diskstats`, whose counters are totals since boot, so the answer
+    /// will hold the previous sample the way `top_processes` does.
+    pub async fn disk_io(&self) -> Result<Json<DiskIo>, ErrorData> {
+        Err(not_implemented("disk_io"))
+    }
+
+    /// What the thermal sensors say, hottest zone first.
+    ///
+    /// Will read `/sys/class/thermal` and `/sys/class/hwmon`.
+    pub async fn thermal(&self) -> Result<Json<Thermal>, ErrorData> {
+        Err(not_implemented("thermal"))
+    }
+}
+
+/// The error a planned tool returns. Nothing can call one yet; the error is here so that
+/// an implemented tool cannot quietly return an empty answer instead.
+fn not_implemented(name: &str) -> ErrorData {
+    ErrorData::internal_error(format!("{name} is planned but not implemented"), None)
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Machine {
     fn get_info(&self) -> ServerConfig {
@@ -699,3 +802,4 @@ machine_info. No shell, no network, nothing written.",
             )
     }
 }
+
