@@ -148,7 +148,8 @@ claude mcp add --scope project machine -- "$PWD/target/release/lembas-machine"
 
 There is nothing else to install: no runtime, no dependency beyond the C library, no
 configuration file, no arguments. `rmcp` is pinned to `=3.11.0` so a build is
-reproducible while the SDK moves. Tagged pushes build a release binary; see
+reproducible while the SDK moves. Every branch push builds both binaries and
+attaches them to the run; a tagged push also publishes a GitHub Release. See
 `.github/workflows/release.yml`.
 
 ## Known gaps
