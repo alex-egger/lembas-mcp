@@ -34,3 +34,10 @@ rustls = { version = "0.23", default-features = false, features = [
   "tls12",
   "logging",
 ] }
+
+[profile.release]
+# The binary is the deliverable, so the slower build is worth paying for: fat LTO and
+# a single codegen unit shrink it, and stripping takes the symbol table out.
+strip = true
+lto = true
+codegen-units = 1

@@ -46,6 +46,6 @@ Not built. Stubs for `profile`, `head` and `select` are in place.
 
 - [ ] aarch64 releases. The release workflow needs a cross toolchain.
 - [ ] Prebuilt binaries, so trying it does not need a Rust toolchain.
-- [ ] A benchmark that re-measures the table in the README, so those numbers can be
-      checked rather than trusted.
+- [ ] Re-measure the README's answer-size table on a second machine: every number in
+      it comes from one laptop. `scripts/bench.py` prints the same figures.
 - [ ] Publish to crates.io once the names are settled.

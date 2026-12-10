@@ -77,7 +77,10 @@ So the budget is not an attempt to beat a well-chosen command. It is there so th
 answer cannot grow without the model being told what it lost, and so that the same
 answer comes back on a machine where `free` is missing or is busybox.
 
-The sizes for `top_processes`, `disk` and `sockets` move with the machine's state.
+The sizes for `top_processes`, `disk` and `sockets` move with the machine's state, and
+`top_processes` also shrinks when calls come quickly, because its window is the gap
+between them: 1012 bytes over a one second gap, 162 bytes averaged over calls six
+milliseconds apart.
 Per-CPU `cpu_usage` is left out of the table because `mpstat` is not installed here
 to compare it against; it is 702 bytes for 24 processors. Over the wire an answer costs
 two to three times its own size, because rmcp sends it twice, once as text and once as
@@ -107,8 +110,8 @@ two tools that read `/sys`.
 
 An agent that has to answer "why is this box slow", "what is this machine" or "is the
 disk full" on a machine where you cannot install a Python runtime, cannot reach a
-package index, and would not let a model run `sh -c` even if you could. One static
-binary, no runtime, no network.
+package index, and would not let a model run `sh -c` even if you could. One binary, no runtime, no
+network, and nothing beyond the C library to install.
 
 ## Layout
 
@@ -152,10 +155,15 @@ reproducible while the SDK moves. Every branch push builds both binaries and
 attaches them to the run; a tagged push also publishes a GitHub Release. See
 `.github/workflows/release.yml`.
 
+`scripts/bench.py` measures a built binary: size, startup, memory, CPU per call and
+answer size.
+
 ## Known gaps
 
 - `disk` and `sockets` cap rows but not bytes, so one long mount point or process name
   can push an answer past the ceiling `top_processes` keeps.
+- The musl build in the release workflow is meant to be static, but no musl target has
+  ever been compiled, so that is unproven. The gnu build links libc, libm and libgcc_s.
 - `lembas-net` does not yet refuse loopback or private addresses, so a model can point
   it at anything the machine can reach. Treat it as a tool for hosts you would let a
   person curl.
