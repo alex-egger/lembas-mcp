@@ -126,7 +126,7 @@ Work in progress. `lembas-machine` is the part that works.
 | crate | state | tests |
 | --- | --- | --- |
 | `lembas-core` | row and line ceilings, middle truncation | 10 |
-| `lembas-machine` | nine tools over `/proc`, `/proc/net` and `/sys`, plus three stubs | 50 |
+| `lembas-machine` | nine tools over `/proc`, `/proc/net` and `/sys`, plus three stubs | 52 |
 | `lembas-data` | stubs for `profile`, `head` and `select`; no server yet | 0 |
 | `lembas-net` | `http_headers`, plus stubs for `dns`, `tls` and `rdap` | 0 |
 
