@@ -1,1 +1,4 @@
 /target
+
+# Local worktrees of this clone, so a branch can be built beside the main checkout.
+/.worktrees
