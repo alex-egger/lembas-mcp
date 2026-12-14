@@ -15,6 +15,7 @@ use std::fs;
 use serde::Serialize;
 
 use crate::cgroup;
+use crate::proc::io_field;
 
 /// Most ancestors a chain carries. A chain from a shell to a compiler is four long, so
 /// this is a ceiling rather than a limit anything reaches.
@@ -116,16 +117,6 @@ fn kib(text: &str) -> Option<u64> {
         .map(|kib| kib * 1024)
 }
 
-/// One `key: value` line of `/proc/<pid>/io`.
-fn io_field(text: &str, key: &str) -> Option<u64> {
-    text.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        (name.trim() == key)
-            .then(|| value.trim().parse::<u64>().ok())
-            .flatten()
-    })
-}
-
 /// The soft limit on open files, from `/proc/<pid>/limits`.
 ///
 /// `None` for `unlimited` as well as for a file that is not there, because a limit that
@@ -148,6 +139,64 @@ pub fn own_pid() -> Option<u32> {
     text.lines()
         .find_map(|line| line.strip_prefix("Pid:"))
         .and_then(|value| value.trim().parse::<u32>().ok())
+}
+
+/// What a lookup by name found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    /// Exactly one process carries the name.
+    One(u32),
+    /// More than one does, each as a pid and the name the kernel gives it, lowest pid
+    /// first. Guessing between them would describe a process nobody asked about.
+    Many(Vec<(u32, String)>),
+    /// Nothing does.
+    None,
+}
+
+/// Whether `needle` appears anywhere in `haystack`, ignoring ASCII case.
+///
+/// A name is matched on any part of itself, so `fire` finds `firefox`, and without
+/// allocating a lowercase copy of every name on the machine.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+/// Find the process or processes whose name contains `name`.
+///
+/// The name compared is `/proc/<pid>/comm`, which is what `top_processes` reports, so
+/// a name read from one answer finds the same process in the other. The kernel caps it
+/// at fifteen characters, so a longer name matches on its beginning. The command line
+/// is never read, for the same reason this module never reads the environment.
+pub fn find_by_name(name: &str) -> Found {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Found::None;
+    };
+
+    let mut matches: Vec<(u32, String)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())?;
+            let comm = fs::read_to_string(entry.path().join("comm")).ok()?;
+            let comm = comm.trim_end_matches('\n');
+            contains_ignore_ascii_case(comm, name).then(|| (pid, comm.to_string()))
+        })
+        .collect();
+    matches.sort();
+
+    match matches.as_slice() {
+        [] => Found::None,
+        [(pid, _)] => Found::One(*pid),
+        _ => Found::Many(matches),
+    }
 }
 
 /// What the kernel says the task is blocked on.
@@ -388,18 +437,6 @@ Swap:                  0 kB
     }
 
     #[test]
-    fn reads_the_block_layer_figures() {
-        let io = "rchar: 2884
-wchar: 0
-read_bytes: 4096
-write_bytes: 8192
-";
-        assert_eq!(io_field(io, "read_bytes"), Some(4096));
-        assert_eq!(io_field(io, "write_bytes"), Some(8192));
-        assert_eq!(io_field(io, "missing"), None);
-    }
-
-    #[test]
     fn reads_a_rollup_into_a_breakdown() {
         let breakdown = parse_rollup(ROLLUP).expect("the sample is a rollup");
         assert_eq!(breakdown.pss_bytes, 170 * 1024);
@@ -481,5 +518,41 @@ write_bytes: 8192
     fn says_so_when_the_process_has_gone() {
         // Above any pid the kernel can hand out, so this can never be a real process.
         assert!(read(u32::MAX, false).is_none());
+    }
+
+    #[test]
+    fn matches_a_name_on_any_part_of_itself_ignoring_case() {
+        assert!(contains_ignore_ascii_case("Firefox", "fire"));
+        assert!(contains_ignore_ascii_case("firefox", "FOX"));
+        assert!(contains_ignore_ascii_case("firefox", "firefox"));
+        assert!(!contains_ignore_ascii_case("firefox", "foxes"));
+        assert!(!contains_ignore_ascii_case("fox", "firefox"));
+        // A window of no length is not a thing to ask for.
+        assert!(!contains_ignore_ascii_case("firefox", ""));
+    }
+
+    #[test]
+    fn finds_a_running_process_by_its_name() {
+        let pid = own_pid().expect("a running process has a pid");
+        let comm =
+            fs::read_to_string(format!("/proc/{pid}/comm")).expect("the kernel publishes a name");
+        let comm = comm.trim_end_matches('\n');
+
+        // Other test binaries of this crate may be running at the same moment and
+        // share a name, so the process reading its own name has to be among the
+        // matches rather than the only one.
+        match find_by_name(comm) {
+            Found::One(found) => assert_eq!(found, pid),
+            Found::Many(candidates) => assert!(
+                candidates.iter().any(|(candidate, _)| *candidate == pid),
+                "the process reading its own name was not among the matches"
+            ),
+            Found::None => panic!("the process reading its own name was not found"),
+        }
+    }
+
+    #[test]
+    fn finds_nothing_for_a_name_no_process_has() {
+        assert_eq!(find_by_name("no-such-process-name-4f2a"), Found::None);
     }
 }

@@ -24,10 +24,17 @@ pub struct Memory {
     pub writeback_bytes: u64,
     /// Available as a share of total, as a percentage.
     pub available_pct: f64,
+    /// How many processes the out-of-memory killer has ended since boot, across the
+    /// whole machine. Null when the kernel does not count them, which is an older
+    /// kernel rather than a machine that has never run out of memory.
+    pub oom_kills: Option<u64>,
 }
 
 /// Parse `/proc/meminfo`. Returns `None` when the total is missing, which means the
 /// file was not what it claims to be rather than that the machine has no memory.
+///
+/// The out-of-memory count is not in this file, so [`oom_kills`] leaves it `None` and
+/// the caller fills it in from `/proc/vmstat`.
 pub fn parse(text: &str) -> Option<Memory> {
     let mut fields: HashMap<&str, u64> = HashMap::new();
     for line in text.lines() {
@@ -64,6 +71,20 @@ pub fn parse(text: &str) -> Option<Memory> {
         } else {
             100.0 * available as f64 / total as f64
         },
+        oom_kills: None,
+    })
+}
+
+/// How many processes the out-of-memory killer has ended, from `/proc/vmstat`.
+///
+/// `None` when the file carries no `oom_kill` line, which is a kernel that does not
+/// count them rather than a machine that has never run out of memory.
+pub fn oom_kills(vmstat: &str) -> Option<u64> {
+    vmstat.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        (fields.next()? == "oom_kill")
+            .then(|| fields.next()?.parse::<u64>().ok())
+            .flatten()
     })
 }
 
@@ -105,6 +126,35 @@ SwapFree:       16777212 kB
     #[test]
     fn refuses_a_file_without_a_total() {
         assert!(parse("MemFree: 1024 kB\n").is_none());
+    }
+
+    #[test]
+    fn leaves_the_out_of_memory_count_to_vmstat() {
+        assert_eq!(parse(SAMPLE).expect("parses").oom_kills, None);
+    }
+
+    const VMSTAT: &str = "nr_free_pages 956784
+nr_zone_inactive_anon 0
+oom_kill 3
+nr_tlb_remote_flush 12
+";
+
+    #[test]
+    fn counts_the_processes_the_out_of_memory_killer_ended() {
+        assert_eq!(oom_kills(VMSTAT), Some(3));
+        assert_eq!(oom_kills("oom_kill 0\n"), Some(0));
+    }
+
+    #[test]
+    fn reads_no_count_from_a_kernel_that_keeps_none() {
+        assert_eq!(oom_kills("nr_free_pages 956784\n"), None);
+        assert_eq!(oom_kills(""), None);
+    }
+
+    #[test]
+    fn reads_no_count_from_a_line_it_cannot_parse() {
+        assert_eq!(oom_kills("oom_kill\n"), None);
+        assert_eq!(oom_kills("oom_kill lots\n"), None);
     }
 
     #[test]

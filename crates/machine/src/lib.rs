@@ -103,6 +103,9 @@ pub struct Machine {
     last_disk: Arc<Mutex<Option<diskio::Sample>>>,
     /// The previous reading of `/proc/net/dev`, so `netdev` can report a window.
     last_net: Arc<Mutex<Option<netdev::Sample>>>,
+    /// The previous sample that read block-layer figures, so an answer ranked by I/O
+    /// reports the window between two such samples rather than between two calls.
+    last_io: Arc<Mutex<Option<Sample>>>,
 }
 
 impl Default for Machine {
@@ -119,6 +122,7 @@ impl Machine {
             history: Arc::new(Mutex::new(health::History::default())),
             last_disk: Arc::new(Mutex::new(None)),
             last_net: Arc::new(Mutex::new(None)),
+            last_io: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -127,10 +131,28 @@ impl Machine {
     /// Sampling inside the lock is the point. Sampling outside it lets two calls in
     /// flight at once hand each other samples taken microseconds apart, or a sample
     /// from after the call's own, and a window like that means nothing.
-    fn swap_sample(&self, sample: impl FnOnce() -> Sample) -> (Sample, Option<Sample>) {
-        let mut guard = self.last.lock().unwrap_or_else(|e| e.into_inner());
+    ///
+    /// `keep_io` asks for the previous sample that read block-layer figures rather
+    /// than the previous call's, so an answer ranked by I/O is measured against
+    /// figures that exist. That sample carries CPU ticks too, so one window still
+    /// describes every column of the answer.
+    fn swap_sample(
+        &self,
+        sample: impl FnOnce() -> Sample,
+        keep_io: bool,
+    ) -> (Sample, Option<Sample>) {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         let now = sample();
-        let previous = guard.replace(now.clone());
+        let previous = if keep_io {
+            // Always `last` before `last_io`, so two calls cannot each wait on the
+            // other.
+            let mut slot = self.last_io.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = slot.replace(now.clone());
+            last.replace(now.clone());
+            previous
+        } else {
+            last.replace(now.clone())
+        };
         (now, previous)
     }
 
@@ -153,18 +175,63 @@ impl Machine {
 }
 
 /// One process, as the answer carries it.
+///
+/// The fields past `rss_bytes` are the figure an answer was ranked by, and only that
+/// one is carried: an answer about CPU or memory looks exactly as it did before it
+/// could be ranked by anything else.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct ProcessRow {
     pub pid: u32,
     pub name: String,
     /// `utime + stime` in clock ticks over the window, or over the process's life when
-    /// there is no window yet.
+    /// there is no window yet or the process started inside it.
     pub cpu_ticks: u64,
     /// Share of all CPU time in the window, as a percentage. Null on the first call,
     /// when there is nothing to compare against.
     pub cpu_share_pct: Option<f64>,
     /// Resident memory, in bytes.
     pub rss_bytes: u64,
+    /// Bytes read and written through the block layer over the window, or since the
+    /// process started when there is no window yet. Only on an answer ranked by I/O.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub io_bytes: Option<u64>,
+    /// Descriptors held open. Only on an answer ranked by descriptors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fds: Option<u64>,
+    /// Threads the process has. Only on an answer ranked by threads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u32>,
+}
+
+/// What a `top_processes` answer is ranked by.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SortBy {
+    /// Processor time over the window.
+    #[default]
+    Cpu,
+    /// Resident memory.
+    Memory,
+    /// Bytes read and written through the block layer over the window.
+    Io,
+    /// Descriptors held open.
+    Fds,
+    /// Threads the process has.
+    Threads,
+}
+
+/// The figure one row is ranked by, which is also the one it carries beyond CPU and
+/// memory.
+fn ranked_by(row: &ProcessRow, sort: SortBy) -> u64 {
+    match sort {
+        SortBy::Cpu => row.cpu_ticks,
+        SortBy::Memory => row.rss_bytes,
+        SortBy::Io => row.io_bytes.unwrap_or(0),
+        SortBy::Fds => row.fds.unwrap_or(0),
+        SortBy::Threads => u64::from(row.threads.unwrap_or(0)),
+    }
 }
 
 /// What the numbers were measured over.
@@ -182,10 +249,16 @@ pub struct TopProcesses {
     pub window: Window,
     /// How many processes were read from `/proc` for this answer.
     pub sampled: usize,
-    /// Highest CPU first.
+    /// What the rows are ranked by, and so which figure each one carries.
+    pub sorted_by: SortBy,
+    /// Highest first.
     pub rows: Vec<ProcessRow>,
     /// How many candidates were left out to keep the answer small.
     pub omitted: usize,
+    /// How many processes could not be read for the figure this answer ranks by. Zero
+    /// for every figure `/proc` publishes to everyone, and the number of processes this
+    /// user may not inspect for the two that are ptrace-gated.
+    pub unreadable: usize,
 }
 
 /// The arguments to `top_processes`.
@@ -193,6 +266,10 @@ pub struct TopProcesses {
 pub struct TopProcessesArgs {
     #[schemars(description = "How many processes to return, 1 to 50. Defaults to 10.")]
     pub limit: Option<usize>,
+    #[schemars(
+        description = "What to rank by: cpu by default, or memory, io, fds or threads. io and fds are readable only for processes this user may inspect, and unreadable says how many were not."
+    )]
+    pub sort: Option<SortBy>,
 }
 
 /// The answer to `disk`.
@@ -288,8 +365,12 @@ pub struct DuArgs {
 /// The arguments to `process`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct ProcessArgs {
-    #[schemars(description = "The process to describe.")]
-    pub pid: u32,
+    #[schemars(description = "The process to describe, by pid. Give this or name, not both.")]
+    pub pid: Option<u32>,
+    #[schemars(
+        description = "The process to describe, by name: any part of what /proc/<pid>/comm says, ignoring case. A name that matches more than one process is an error listing them. Give this or pid, not both."
+    )]
+    pub name: Option<String>,
     #[schemars(
         description = "List the descriptors it holds, which costs a read per descriptor. Defaults to false."
     )]
@@ -351,6 +432,31 @@ fn json_len<T: Serialize>(value: &T) -> usize {
     serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
 }
 
+/// The message for a name that matched more than one process: enough of them to pick a
+/// pid from, and how many there were.
+fn ambiguous(name: &str, candidates: &[(u32, String)]) -> String {
+    /// Most candidates a message names, however many there were.
+    const SHOWN: usize = 8;
+
+    let listed = candidates
+        .iter()
+        .take(SHOWN)
+        .map(|(pid, comm)| format!("{pid} ({comm})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let hidden = candidates.len().saturating_sub(SHOWN);
+    let rest = if hidden == 0 {
+        String::new()
+    } else {
+        format!(", and {hidden} more")
+    };
+
+    format!(
+        "{} processes are named like {name}; give a pid instead: {listed}{rest}",
+        candidates.len()
+    )
+}
+
 /// One decimal place is what a percentage needs to be read, and a third of the bytes of
 /// a full float.
 fn round1(value: f64) -> f64 {
@@ -372,13 +478,16 @@ fn kernel_and_arch() -> (Option<String>, Option<String>) {
 impl Machine {
     #[tool(
         name = "top_processes",
-        description = "The processes using the most CPU on this machine, measured since the \
-previous call to this tool. The first call has no window and reports cumulative CPU time \
-instead. Rows are highest CPU first. Processes that used no CPU in the window are not \
-listed. Read-only: reads /proc and nothing else.",
+        description = "The processes this machine is spending the most on, measured since \
+the previous call to this tool: CPU by default, or resident memory, bytes read and written \
+through the block layer, open descriptors or threads when asked. The first call has no \
+window and reports cumulative figures instead. Rows are highest first and carry the figure \
+they are ranked by; a process that moved nothing in the window is not listed for CPU or \
+I/O. unreadable counts the processes whose figure could not be read. Read-only: reads \
+/proc and nothing else.",
         output_schema = crate::schema::output_schema_for::<TopProcesses>(),
         annotations(
-            title = "Top processes by CPU",
+            title = "Top processes, ranked by what they use",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = false,
@@ -390,81 +499,129 @@ listed. Read-only: reads /proc and nothing else.",
         Parameters(args): Parameters<TopProcessesArgs>,
     ) -> Result<Json<TopProcesses>, ErrorData> {
         let limit = args.limit.unwrap_or(10).clamp(1, 50);
-        let (now, previous) = self.swap_sample(proc::sample);
+        let sort = args.sort.unwrap_or_default();
+        let ranked_by_io = sort == SortBy::Io;
+        // The block-layer figures cost a read per process, so they are taken only for
+        // the sort that needs them, and the window such an answer reports is the one
+        // between two samples that read them rather than between two calls.
+        let (now, previous) = self.swap_sample(|| proc::sample(ranked_by_io), ranked_by_io);
+        let fds = (sort == SortBy::Fds).then(proc::count_fds);
         let sampled = now.procs.len();
 
-        let (window, candidates) = match previous {
-            Some(prev) => {
-                let total = now.total_ticks.saturating_sub(prev.total_ticks);
-                let mut rows: Vec<ProcessRow> = Vec::new();
-                for (pid, p) in &now.procs {
-                    let Some(old) = prev.procs.get(pid) else {
-                        continue;
-                    };
-                    let delta = p.ticks.saturating_sub(old.ticks);
-                    if delta == 0 {
-                        continue;
-                    }
-                    rows.push(ProcessRow {
-                        pid: *pid,
-                        name: p.comm.clone(),
-                        cpu_ticks: delta,
-                        cpu_share_pct: Some(if total == 0 {
+        let io_now = now.io.as_ref();
+        let io_before = previous.as_ref().and_then(|prev| prev.io.as_ref());
+        let total = previous
+            .as_ref()
+            .map_or(0, |prev| now.total_ticks.saturating_sub(prev.total_ticks));
+
+        // What one process moved through the block layer over the window, or since it
+        // started when there is no window yet. `None` for a process that was already
+        // running and has no earlier reading, which is not one that moved nothing.
+        let io_bytes = |pid: u32| -> Option<u64> {
+            if !ranked_by_io {
+                return None;
+            }
+            let counters = io_now?.procs.get(&pid)?;
+            let bytes = counters.read_bytes.saturating_add(counters.write_bytes);
+            match io_before.and_then(|io| io.procs.get(&pid)) {
+                Some(before) => {
+                    Some(bytes.saturating_sub(before.read_bytes.saturating_add(before.write_bytes)))
+                }
+                None if previous.is_none() => Some(bytes),
+                None => None,
+            }
+        };
+
+        let mut rows: Vec<ProcessRow> = Vec::new();
+        for (pid, p) in &now.procs {
+            let before = previous.as_ref().and_then(|prev| prev.procs.get(pid));
+            let (cpu_ticks, cpu_share_pct) = match before {
+                Some(before) => {
+                    let delta = p.ticks.saturating_sub(before.ticks);
+                    (
+                        delta,
+                        Some(if total == 0 {
                             0.0
                         } else {
                             round1(100.0 * delta as f64 / total as f64)
                         }),
-                        rss_bytes: p.rss_bytes,
-                    });
+                    )
                 }
-                rows.sort_by_key(|row| std::cmp::Reverse(row.cpu_ticks));
-                (
-                    Window {
-                        seconds: Some(now.at.saturating_duration_since(prev.at).as_secs_f64()),
-                        cpu_ticks: Some(total),
-                    },
-                    rows,
-                )
+                None => (p.ticks, None),
+            };
+
+            let io = io_bytes(*pid);
+            let descriptors = fds
+                .as_ref()
+                .and_then(|counts| counts.counts.get(pid).copied());
+
+            // A process that moved nothing in the window is not what a ranked answer
+            // is for, and one whose figure could not be read cannot be ranked at all.
+            let keep = match sort {
+                SortBy::Cpu => match (previous.is_some(), before) {
+                    (true, Some(before)) => p.ticks.saturating_sub(before.ticks) > 0,
+                    (true, None) => false,
+                    (false, _) => true,
+                },
+                SortBy::Io => io.is_some_and(|bytes| previous.is_none() || bytes > 0),
+                SortBy::Memory | SortBy::Threads => true,
+                SortBy::Fds => descriptors.is_some(),
+            };
+            if !keep {
+                continue;
             }
-            None => {
-                let mut rows: Vec<ProcessRow> = now
-                    .procs
-                    .values()
-                    .map(|p| ProcessRow {
-                        pid: p.pid,
-                        name: p.comm.clone(),
-                        cpu_ticks: p.ticks,
-                        cpu_share_pct: None,
-                        rss_bytes: p.rss_bytes,
-                    })
-                    .collect();
-                rows.sort_by_key(|row| std::cmp::Reverse(row.cpu_ticks));
-                (
-                    Window {
-                        seconds: None,
-                        cpu_ticks: None,
-                    },
-                    rows,
-                )
-            }
-        };
+
+            rows.push(ProcessRow {
+                pid: *pid,
+                name: p.comm.clone(),
+                cpu_ticks,
+                cpu_share_pct,
+                rss_bytes: p.rss_bytes,
+                io_bytes: io,
+                fds: descriptors,
+                threads: (sort == SortBy::Threads).then_some(p.threads),
+            });
+        }
+
+        // A tie is broken by pid, so two answers over the same window list the same
+        // rows in the same order.
+        rows.sort_by_key(|row| (std::cmp::Reverse(ranked_by(row, sort)), row.pid));
 
         // Row ceiling first, then the byte ceiling: a wide row must not be able to push
         // the answer past what the caller asked for.
-        let fitted = fit_rows(candidates, Budget::new(MAX_BYTES, limit), json_len);
+        let fitted = fit_rows(rows, Budget::new(MAX_BYTES, limit), json_len);
+
+        let window = match &previous {
+            Some(prev) => Window {
+                seconds: Some(now.at.saturating_duration_since(prev.at).as_secs_f64()),
+                cpu_ticks: Some(total),
+            },
+            None => Window {
+                seconds: None,
+                cpu_ticks: None,
+            },
+        };
 
         Ok(Json(TopProcesses {
             window,
             sampled,
+            sorted_by: sort,
             rows: fitted.kept,
             omitted: fitted.dropped,
+            unreadable: match sort {
+                SortBy::Io => io_now.map_or(0, |io| io.unreadable as usize),
+                SortBy::Fds => fds.as_ref().map_or(0, |counts| counts.unreadable as usize),
+                SortBy::Cpu | SortBy::Memory | SortBy::Threads => 0,
+            },
         }))
     }
 
     #[tool(
         name = "memory",
         description = "How much memory this machine has and how much is available, in bytes, \
-including buffers, cache and swap. Read-only: reads /proc/meminfo and nothing else.",
+including buffers, cache, swap, what the kernel holds in slab and is waiting to write, \
+and how many processes the out-of-memory killer has ended since boot. Read-only: reads \
+/proc/meminfo and /proc/vmstat.",
         output_schema = crate::schema::output_schema_for::<Memory>(),
         annotations(
             title = "Memory",
@@ -478,9 +635,14 @@ including buffers, cache and swap. Read-only: reads /proc/meminfo and nothing el
         let text = fs::read_to_string("/proc/meminfo").map_err(|e| {
             ErrorData::internal_error(format!("could not read /proc/meminfo: {e}"), None)
         })?;
-        meminfo::parse(&text)
-            .map(Json)
-            .ok_or_else(|| ErrorData::internal_error("/proc/meminfo carried no MemTotal", None))
+        // A kernel that does not count out-of-memory kills leaves the figure absent
+        // rather than zero, so a vmstat that cannot be read is not an error.
+        let vmstat = fs::read_to_string("/proc/vmstat").unwrap_or_default();
+
+        let mut memory = meminfo::parse(&text)
+            .ok_or_else(|| ErrorData::internal_error("/proc/meminfo carried no MemTotal", None))?;
+        memory.oom_kills = meminfo::oom_kills(&vmstat);
+        Ok(Json(memory))
     }
 
     #[tool(
@@ -916,10 +1078,11 @@ early. Read-only: walks the tree without following symlinks.",
 
     #[tool(
         name = "process",
-        description = "One process in detail: what state it is in, what the kernel says it is \
-blocked on, how many descriptors it holds against its limit, how much it has read and \
-written, and which control group it is in. The environment is never read. Read-only: \
-reads /proc/<pid>.",
+        description = "One process in detail, named by pid or by name: what state it is in, \
+what the kernel says it is blocked on, how many descriptors it holds against its limit, \
+how much it has read and written, where its memory went, what spawned it and which \
+control group it is in. Pass files to list the descriptors it holds. The environment is \
+never read. Read-only: reads /proc/<pid>.",
         output_schema = crate::schema::output_schema_for::<ProcessDetail>(),
         annotations(
             title = "One process in detail",
@@ -933,11 +1096,48 @@ reads /proc/<pid>.",
         &self,
         Parameters(args): Parameters<ProcessArgs>,
     ) -> Result<Json<ProcessDetail>, ErrorData> {
-        process::read(args.pid, args.files.unwrap_or(false))
+        let pid = match (args.pid, args.name.as_deref()) {
+            (Some(_), Some(_)) => {
+                return Err(ErrorData::invalid_params(
+                    "give a pid or a name, not both",
+                    None,
+                ));
+            }
+            (None, None) => {
+                return Err(ErrorData::invalid_params(
+                    "give a pid or a name to describe",
+                    None,
+                ));
+            }
+            (Some(pid), None) => pid,
+            (None, Some("")) => {
+                return Err(ErrorData::invalid_params(
+                    "the name to look for is empty",
+                    None,
+                ));
+            }
+            (None, Some(name)) => match process::find_by_name(name) {
+                process::Found::One(pid) => pid,
+                process::Found::None => {
+                    return Err(ErrorData::invalid_params(
+                        format!("no process is named like {name}"),
+                        None,
+                    ));
+                }
+                // A name that matches more than one process is not a guess to make:
+                // describing the wrong one is worse than asking for a pid.
+                process::Found::Many(candidates) => {
+                    return Err(ErrorData::invalid_params(
+                        ambiguous(name, &candidates),
+                        None,
+                    ));
+                }
+            },
+        };
+
+        process::read(pid, args.files.unwrap_or(false))
             .map(Json)
-            .ok_or_else(|| {
-                ErrorData::invalid_params(format!("no process {} to read", args.pid), None)
-            })
+            .ok_or_else(|| ErrorData::invalid_params(format!("no process {pid} to read"), None))
     }
 
     #[tool(
@@ -1229,14 +1429,39 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{Machine, round1};
-    use crate::proc::Sample;
+    use super::{Machine, ProcessRow, SortBy, ambiguous, ranked_by, round1};
+    use crate::proc::{IoFigures, Sample};
 
     fn fake_sample() -> Sample {
         Sample {
             at: Instant::now(),
             total_ticks: 0,
             procs: HashMap::new(),
+            io: None,
+        }
+    }
+
+    /// A sample that read block-layer figures, as an answer ranked by I/O takes.
+    fn fake_io_sample() -> Sample {
+        Sample {
+            io: Some(IoFigures {
+                procs: HashMap::new(),
+                unreadable: 0,
+            }),
+            ..fake_sample()
+        }
+    }
+
+    fn a_row(io_bytes: Option<u64>, fds: Option<u64>, threads: Option<u32>) -> ProcessRow {
+        ProcessRow {
+            pid: 1,
+            name: "sh".to_string(),
+            cpu_ticks: 7,
+            cpu_share_pct: Some(1.5),
+            rss_bytes: 9,
+            io_bytes,
+            fds,
+            threads,
         }
     }
 
@@ -1261,12 +1486,15 @@ mod tests {
         let first = {
             let machine = machine.clone();
             thread::spawn(move || {
-                machine.swap_sample(|| {
-                    let sample = fake_sample();
-                    a_sampled_tx.send(()).expect("the second call is waiting");
-                    let _ = b_stored_rx.recv_timeout(Duration::from_millis(200));
-                    sample
-                })
+                machine.swap_sample(
+                    || {
+                        let sample = fake_sample();
+                        a_sampled_tx.send(()).expect("the second call is waiting");
+                        let _ = b_stored_rx.recv_timeout(Duration::from_millis(200));
+                        sample
+                    },
+                    false,
+                )
             })
         };
 
@@ -1274,7 +1502,7 @@ mod tests {
             let machine = machine.clone();
             thread::spawn(move || {
                 a_sampled_rx.recv().expect("the first call sampled");
-                let result = machine.swap_sample(fake_sample);
+                let result = machine.swap_sample(fake_sample, false);
                 let _ = b_stored_tx.send(());
                 result
             })
@@ -1302,5 +1530,81 @@ mod tests {
             1,
             "exactly one call in a burst has no window"
         );
+    }
+
+    /// An answer ranked by I/O is measured against the last sample that read
+    /// block-layer figures. A call that did not read them must not throw that window
+    /// away, or every I/O answer after a CPU one would report no window at all.
+    #[test]
+    fn an_io_window_survives_a_call_that_did_not_read_block_counters() {
+        let machine = Machine::new();
+
+        let (_, first) = machine.swap_sample(fake_io_sample, true);
+        assert!(first.is_none(), "the first reading has nothing before it");
+
+        let (_, cpu_previous) = machine.swap_sample(fake_sample, false);
+        assert!(cpu_previous.is_some(), "a CPU call keeps its own window");
+
+        let (_, io_previous) = machine.swap_sample(fake_io_sample, true);
+        assert!(
+            io_previous.is_some(),
+            "the call in between took the window the I/O answer was measured over"
+        );
+    }
+
+    #[test]
+    fn a_cpu_window_is_not_taken_from_the_io_slot() {
+        let machine = Machine::new();
+        machine.swap_sample(fake_io_sample, true);
+
+        // The second call read no block counters, so it must be handed the sample the
+        // first one took rather than nothing.
+        let (_, previous) = machine.swap_sample(fake_sample, false);
+        assert!(previous.is_some_and(|sample| sample.io.is_some()));
+    }
+
+    #[test]
+    fn ranks_a_row_by_the_figure_the_answer_asked_for() {
+        let row = a_row(Some(11), Some(13), Some(15));
+        assert_eq!(ranked_by(&row, SortBy::Cpu), 7);
+        assert_eq!(ranked_by(&row, SortBy::Memory), 9);
+        assert_eq!(ranked_by(&row, SortBy::Io), 11);
+        assert_eq!(ranked_by(&row, SortBy::Fds), 13);
+        assert_eq!(ranked_by(&row, SortBy::Threads), 15);
+    }
+
+    #[test]
+    fn a_row_ranked_by_cpu_carries_no_other_figure() {
+        // The point of leaving the other figures out: an answer about CPU is the same
+        // size it was before it could be ranked by anything else.
+        let text = serde_json::to_string(&a_row(None, None, None)).expect("serializes");
+        assert!(text.contains("cpu_ticks"));
+        assert!(text.contains("rss_bytes"));
+        assert!(!text.contains("io_bytes"));
+        assert!(!text.contains("fds"));
+        assert!(!text.contains("threads"));
+    }
+
+    #[test]
+    fn an_ambiguous_name_lists_the_processes_it_matched() {
+        let candidates = vec![
+            (10, "node".to_string()),
+            (11, "node".to_string()),
+            (12, "node".to_string()),
+        ];
+        let message = ambiguous("node", &candidates);
+        assert!(message.contains("3 processes"), "{message}");
+        assert!(message.contains("10 (node)"), "{message}");
+        assert!(message.contains("12 (node)"), "{message}");
+        assert!(!message.contains("more"), "{message}");
+    }
+
+    #[test]
+    fn an_ambiguous_name_says_how_many_it_left_out() {
+        let candidates: Vec<(u32, String)> =
+            (0u32..12).map(|pid| (pid, "node".to_string())).collect();
+        let message = ambiguous("node", &candidates);
+        assert!(message.contains("12 processes"), "{message}");
+        assert!(message.contains("and 4 more"), "{message}");
     }
 }
