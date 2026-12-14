@@ -32,6 +32,7 @@ pub mod pressure;
 pub mod proc;
 pub mod process;
 pub mod schema;
+mod slot;
 pub mod sockets;
 pub mod thermal;
 mod tools;
@@ -47,6 +48,7 @@ use rmcp::{
 };
 
 use crate::proc::Sample;
+use crate::slot::Slot;
 
 pub use tools::batteries::Batteries;
 pub use tools::cgroup::CgroupArgs;
@@ -68,16 +70,16 @@ pub use tools::top_processes::{ProcessRow, SortBy, TopProcesses, TopProcessesArg
 #[derive(Debug, Clone)]
 pub struct Machine {
     tool_router: ToolRouter<Self>,
-    last: Arc<Mutex<Option<Sample>>>,
+    last: Slot<Sample>,
     /// The recent samples `health` judges this machine against.
     history: Arc<Mutex<health::History>>,
     /// The previous reading of `/proc/diskstats`, so `disk_io` can report a window.
-    last_disk: Arc<Mutex<Option<diskio::Sample>>>,
+    last_disk: Slot<diskio::Sample>,
     /// The previous reading of `/proc/net/dev`, so `netdev` can report a window.
-    last_net: Arc<Mutex<Option<netdev::Sample>>>,
+    last_net: Slot<netdev::Sample>,
     /// The previous sample that read block-layer figures, so an answer ranked by I/O
     /// reports the window between two such samples rather than between two calls.
-    last_io: Arc<Mutex<Option<Sample>>>,
+    last_io: Slot<Sample>,
 }
 
 impl Default for Machine {
@@ -109,59 +111,39 @@ impl Machine {
                 + Self::disk_io_router()
                 + Self::thermal_router()
                 + Self::netdev_router(),
-            last: Arc::new(Mutex::new(None)),
+            last: Slot::new(),
             history: Arc::new(Mutex::new(health::History::default())),
-            last_disk: Arc::new(Mutex::new(None)),
-            last_net: Arc::new(Mutex::new(None)),
-            last_io: Arc::new(Mutex::new(None)),
+            last_disk: Slot::new(),
+            last_net: Slot::new(),
+            last_io: Slot::new(),
         }
     }
 
-    /// Take a sample and hand back the previous one, under a single lock.
-    ///
-    /// Sampling inside the lock is the point. Sampling outside it lets two calls in
-    /// flight at once hand each other samples taken microseconds apart, or a sample
-    /// from after the call's own, and a window like that means nothing.
+    /// Take a sample and hand back the previous one.
     ///
     /// `keep_io` asks for the previous sample that read block-layer figures rather
     /// than the previous call's, so an answer ranked by I/O is measured against
     /// figures that exist. That sample carries CPU ticks too, so one window still
-    /// describes every column of the answer.
+    /// describes every column of the answer. That is the one case that needs two slots
+    /// at once, so it takes them in a fixed order, `last` before `last_io`, and two
+    /// calls cannot each wait on the other. `Slot` takes the reading inside the lock
+    /// either way, which is what stops two calls in flight at once handing each other
+    /// samples taken microseconds apart, or a sample from after the call's own.
     fn swap_sample(
         &self,
         sample: impl FnOnce() -> Sample,
         keep_io: bool,
     ) -> (Sample, Option<Sample>) {
-        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        let now = sample();
-        let previous = if keep_io {
-            // Always `last` before `last_io`, so two calls cannot each wait on the
-            // other.
-            let mut slot = self.last_io.lock().unwrap_or_else(|e| e.into_inner());
-            let previous = slot.replace(now.clone());
-            last.replace(now.clone());
-            previous
-        } else {
-            last.replace(now.clone())
-        };
-        (now, previous)
-    }
+        if !keep_io {
+            return self.last.swap(sample);
+        }
 
-    /// Take a sample of something that may not be readable, and hand back the previous one.
-    ///
-    /// The same rule as `swap_sample`, and for the same reason: sampling happens inside
-    /// the lock, so two calls in flight at once cannot hand each other a sample from each
-    /// other's future. A sampler that cannot read leaves the last sample alone rather
-    /// than replacing it with an empty one, so a later call cannot be handed a window
-    /// measured against nothing.
-    fn swap_windowed<T: Clone>(
-        slot: &Mutex<Option<T>>,
-        sample: impl FnOnce() -> Option<T>,
-    ) -> Option<(T, Option<T>)> {
-        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        let now = sample()?;
-        let previous = guard.replace(now.clone());
-        Some((now, previous))
+        let mut last = self.last.lock();
+        let now = sample();
+        let mut io = self.last_io.lock();
+        let previous = io.replace(now.clone());
+        last.replace(now.clone());
+        (now, previous)
     }
 }
 

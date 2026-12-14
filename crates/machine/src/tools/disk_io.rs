@@ -28,7 +28,7 @@ first call has no window and reports since boot. Read-only: reads /proc/diskstat
         )
     )]
     pub async fn disk_io(&self) -> Result<Json<DiskIo>, ErrorData> {
-        let (now, previous) = Self::swap_windowed(&self.last_disk, diskio::read).ok_or_else(|| {
+        let (now, previous) = self.last_disk.swap_if_some(diskio::read).ok_or_else(|| {
             ErrorData::internal_error(
                 "this kernel does not report block device counters; /proc/diskstats is not there",
                 None,

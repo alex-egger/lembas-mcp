@@ -27,7 +27,7 @@ no window and reports since boot. Read-only: reads /proc/net/dev.",
         )
     )]
     pub async fn netdev(&self) -> Result<Json<NetIo>, ErrorData> {
-        let (now, previous) = Self::swap_windowed(&self.last_net, netdev::read).ok_or_else(|| {
+        let (now, previous) = self.last_net.swap_if_some(netdev::read).ok_or_else(|| {
             ErrorData::internal_error(
                 "this kernel does not report network interface counters; /proc/net/dev is not there",
                 None,
