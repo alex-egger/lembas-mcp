@@ -6,6 +6,11 @@
 //! Known gap, stated rather than hidden: a model can point these tools at any URL, so
 //! this crate does not yet stop it reaching a loopback or private address. Until that
 //! guard exists, treat it as a tool for hosts you would let a person curl.
+//!
+//! Leaving the machine is not the same as changing it: this crate forbids `unsafe`, and
+//! `tests/read_only.rs` fails if a line appears that would spawn a process or write.
+
+#![forbid(unsafe_code)]
 
 use std::time::Duration;
 
@@ -19,6 +24,15 @@ use serde::Serialize;
 
 /// Most headers an answer may carry.
 const MAX_HEADERS: usize = 40;
+/// Most bytes the rows of one answer may serialize to. A header value can be long, so a
+/// row ceiling alone would not bound the answer.
+const MAX_BYTES: usize = 2_000;
+
+/// What one header row costs in bytes once serialized, which is what the byte ceiling
+/// counts. A row that cannot be measured is treated as one that cannot fit.
+fn json_len<T: Serialize>(value: &T) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+}
 
 /// Make `ring` the process-wide rustls provider. reqwest is built without one so that the
 /// build needs nothing beyond a C compiler; a client built before this runs fails rather
@@ -218,7 +232,7 @@ is never read. Follows up to five redirects and gives up after ten seconds.",
             .collect();
         rows.sort_by(|a, b| a.name.cmp(&b.name));
 
-        let fitted = fit_rows(rows, Budget::rows(MAX_HEADERS));
+        let fitted = fit_rows(rows, Budget::new(MAX_BYTES, MAX_HEADERS), json_len);
 
         Ok(Json(HttpHeaders {
             url: args.url,

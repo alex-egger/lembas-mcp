@@ -110,6 +110,24 @@ pub fn usage(mount_point: &str) -> Option<(u64, u64)> {
     ))
 }
 
+/// The fullest filesystem that holds data, as its mount point and the share used.
+///
+/// `None` when no filesystem would say how full it is, which is a different answer from
+/// every filesystem being empty.
+pub fn fullest(text: &str) -> Option<(String, f64)> {
+    parse(text)
+        .into_iter()
+        .filter(|raw| !is_pseudo(&raw.fs_type))
+        .filter_map(|raw| {
+            let (total, available) = usage(&raw.mount_point)?;
+            (total > 0).then(|| {
+                let used = total.saturating_sub(available);
+                (raw.mount_point, 100.0 * used as f64 / total as f64)
+            })
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
 /// The field types differ across targets, so convert without assuming one.
 fn to_u64<T: TryInto<u64>>(value: T) -> u64 {
     value.try_into().unwrap_or(0)
@@ -156,5 +174,20 @@ sys /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0
     #[test]
     fn skips_lines_with_too_few_fields() {
         assert!(parse("/dev/sdb1 /\n").is_empty());
+    }
+
+    #[test]
+    fn finds_the_fullest_filesystem_that_holds_data() {
+        let found = fullest(SAMPLE).expect("the root filesystem says how full it is");
+        // The only entries that hold data in SAMPLE are / and /boot/efi, so whichever
+        // of them this machine can actually statvfs is the answer.
+        assert!(found.0 == "/" || found.0 == "/boot/efi");
+        assert!((0.0..=100.0).contains(&found.1));
+    }
+
+    #[test]
+    fn ignores_filesystems_that_hold_nothing() {
+        let text = "proc /proc proc rw 0 0\nsys /sys sysfs rw 0 0\n";
+        assert!(fullest(text).is_none());
     }
 }

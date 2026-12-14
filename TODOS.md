@@ -7,17 +7,24 @@ tools that can answer.
 
 ## lembas-machine
 
-- [ ] `pressure`: stall figures from `/proc/pressure/{cpu,memory,io}`. Stubbed. The
-      kernel reports no `full` line for the CPU, so that field stays optional.
 - [ ] `disk_io`: per-device I/O from `/proc/diskstats`, windowed the way
       `top_processes` is. Stubbed. Sectors there are 512 bytes, so convert before
       reporting bytes.
 - [ ] `thermal`: `/sys/class/thermal` and `/sys/class/hwmon`, hottest zone first.
       Stubbed.
-- [ ] A byte ceiling for `disk` and `sockets`. They cap rows only, so one long mount
-      point or process name can push an answer past what `top_processes` allows.
 - [ ] `netdev`: per-interface counters from `/proc/net/dev`, windowed the same way.
-- [ ] Per-process detail: `/proc/<pid>/status`, limits, open file count, cgroup.
+- [ ] Per-process depth beyond `process`: `/proc/<pid>/smaps` for where the memory
+      actually went, per-thread state, and namespaces.
+- [ ] The kernel log, which is where "why did this process disappear" is answered for a
+      host rather than a container. `/dev/kmsg` needs `CAP_SYSLOG` whatever its
+      permissions say, so it would fail for most users; `cgroup` reports the OOM kill
+      count instead. A tool that reads it needs a privileged reader or a host that
+      exposes the ring buffer another way.
+- [ ] `du` walks for five seconds at most. Whether that ceiling should be an argument,
+      and whether a truncated answer should say how much of each child it managed to
+      measure, are both open.
+- [ ] `health` keeps its baseline in memory and loses it when the server restarts.
+      Persisting it would mean writing, which this crate does not do.
 
 ## lembas-data
 
@@ -47,5 +54,10 @@ Not built. Stubs for `profile`, `head` and `select` are in place.
 - [ ] aarch64 releases. The release workflow needs a cross toolchain.
 - [ ] Prebuilt binaries, so trying it does not need a Rust toolchain.
 - [ ] Re-measure the README's answer-size table on a second machine: every number in
-      it comes from one laptop. `scripts/bench.py` prints the same figures.
+      it comes from one laptop. `scripts/bench.py` prints the same figures, and now
+      prints the `tools/list` size as well.
+- [ ] `lembas-net` should use the same lean output schema as `lembas-machine` once it
+      has more than one tool; `http_headers` alone is too small to be worth it.
+- [ ] `fit_lines` and `truncate_middle` still have no caller: every answer here is
+      structured JSON, so nothing is text. Decide whether to keep them.
 - [ ] Publish to crates.io once the names are settled.

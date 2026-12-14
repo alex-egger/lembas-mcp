@@ -6,6 +6,11 @@
 //!
 //! The rule this crate has to keep: a model asking what a column looks like should not
 //! pay for the column.
+//!
+//! Nothing in this crate writes to the table it is asked about, and `tests/read_only.rs`
+//! is what keeps that true.
+
+#![forbid(unsafe_code)]
 
 use rmcp::{ErrorData, Json, handler::server::wrapper::Parameters};
 use serde::Serialize;

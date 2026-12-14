@@ -40,6 +40,15 @@ WORKLOAD = [
     ("batteries", {}, 1000),
     ("machine_info", {}, 2000),
     ("cpu_usage", {"window_ms": 50}, 20),
+    ("pressure", {}, 1000),
+    ("cgroup", {}, 1000),
+    # PID 1 is the one process every Linux machine has, and its descriptors and block
+    # layer figures are usually unreadable to a normal user, which is itself the answer.
+    ("process", {"pid": 1}, 1000),
+    # A subtree rather than the root: a walk of / usually hits the ceiling, and a bench
+    # that spends five seconds a call measuring a truncation is not measuring anything.
+    ("du", {"path": "/var"}, 3),
+    ("health", {}, 200),
 ]
 
 TICK = os.sysconf("SC_CLK_TCK")
@@ -120,6 +129,25 @@ def bench(binary, tool, arguments, calls):
     }
 
 
+def catalogue(binary):
+    """The tool catalogue a host pays for before it calls anything.
+
+    Every session is charged this once, so unlike the per-call figures below it does not
+    depend on how often a tool is called. It is also the largest single cost the server
+    has, which is why it is measured rather than assumed.
+    """
+    proc, _ = start(binary)
+    proc.stdin.write(
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n"
+    )
+    proc.stdin.flush()
+    line = proc.stdout.readline()
+    proc.stdin.close()
+    proc.wait(timeout=15)
+    tools = json.loads(line)["result"]["tools"]
+    return len(tools), len(json.dumps(tools, separators=(",", ":"))), len(line)
+
+
 def main():
     binary = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_BINARY
     if not os.path.exists(binary):
@@ -127,6 +155,8 @@ def main():
 
     print(f"binary: {binary}")
     print(f"size:   {os.path.getsize(binary)} bytes")
+    count, compact, wire = catalogue(binary)
+    print(f"tools:  {count} listed, {compact} bytes as JSON, {wire} on the wire")
     print()
 
     header = "%-15s %6s %10s %12s %12s %8s %8s %9s %8s" % (

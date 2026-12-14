@@ -22,7 +22,7 @@ impl Budget {
         }
     }
 
-    /// A ceiling on rows alone, for an answer returned as data rather than as text.
+    /// A ceiling on rows alone, for an answer whose rows cannot be measured.
     ///
     /// The byte ceiling is left to the caller, which knows how its rows serialize.
     pub const fn rows(max_rows: usize) -> Self {
@@ -56,19 +56,35 @@ impl<T> Fitted<T> {
     }
 }
 
-/// Keep at most `budget.max_rows` rows, in the order given.
+/// Keep the leading rows that fit both ceilings, then say how many did not.
 ///
-/// This counts rows only. It cannot know how large a row is; use [`fit_lines`] when the
-/// result is text and the byte ceiling matters too.
-pub fn fit_rows<T>(mut rows: Vec<T>, budget: Budget) -> Fitted<T> {
-    if rows.len() <= budget.max_rows {
-        return Fitted {
-            kept: rows,
-            dropped: 0,
-        };
+/// `size` returns what one row costs in bytes, which is the caller's business because only
+/// the caller knows how its rows serialize; a row that cannot be measured should return
+/// `usize::MAX`, so that it is dropped rather than emitted at an unknown size.
+///
+/// The byte ceiling covers the rows as a JSON array: two brackets, and a comma before
+/// every row but the first. Each row is measured once, so this stays linear however many
+/// rows come in.
+///
+/// Order is preserved, as it is in [`fit_lines`]: once a row does not fit, every later row
+/// is counted as dropped rather than sneaking in because it happened to be short. A single
+/// row wider than the whole ceiling therefore empties the answer, and `dropped` says so.
+///
+/// [`Budget::rows`] sets no byte ceiling, so with it only `max_rows` applies.
+pub fn fit_rows<T>(mut rows: Vec<T>, budget: Budget, size: impl Fn(&T) -> usize) -> Fitted<T> {
+    let mut kept = 0usize;
+    let mut used = 2usize;
+    while kept < rows.len() && kept < budget.max_rows {
+        let cost = size(&rows[kept]).saturating_add(usize::from(kept > 0));
+        if used.saturating_add(cost) > budget.max_bytes {
+            break;
+        }
+        used = used.saturating_add(cost);
+        kept += 1;
     }
-    let dropped = rows.len() - budget.max_rows;
-    rows.truncate(budget.max_rows);
+
+    let dropped = rows.len() - kept;
+    rows.truncate(kept);
     Fitted {
         kept: rows,
         dropped,
@@ -79,32 +95,49 @@ pub fn fit_rows<T>(mut rows: Vec<T>, budget: Budget) -> Fitted<T> {
 ///
 /// Order is preserved: once a line does not fit, every later line is counted as dropped
 /// rather than sneaking in because it happened to be short.
+///
+/// The note about what was left out is counted against `max_bytes` like any other line, so
+/// the string returned fits the ceiling. A ceiling too small to hold the note at all is the
+/// one exception: the note is then returned on its own, because an answer that says nothing
+/// about what it dropped is worse than one that overshoots by a few bytes.
 pub fn fit_lines(text: &str, budget: Budget) -> String {
-    let mut out = String::new();
-    let mut kept = 0usize;
-    let mut dropped = 0usize;
-    let mut full = false;
+    let lines: Vec<&str> = text.lines().collect();
 
-    for line in text.lines() {
-        if full {
-            dropped += 1;
-            continue;
-        }
+    // The longest prefix that fits both ceilings on its own.
+    let mut kept = 0usize;
+    let mut used = 0usize;
+    for line in &lines {
         // +1 for the newline this line will carry.
-        if kept >= budget.max_rows || out.len() + line.len() + 1 > budget.max_bytes {
-            full = true;
-            dropped += 1;
-            continue;
+        let cost = line.len() + 1;
+        if kept >= budget.max_rows || used.saturating_add(cost) > budget.max_bytes {
+            break;
         }
-        out.push_str(line);
-        out.push('\n');
+        used += cost;
         kept += 1;
     }
 
+    // The note is part of the answer, so give lines back from the end until it fits too.
+    let mut dropped = lines.len() - kept;
+    while dropped > 0 && kept > 0 && used.saturating_add(note(dropped).len()) > budget.max_bytes {
+        kept -= 1;
+        used -= lines[kept].len() + 1;
+        dropped += 1;
+    }
+
+    let mut out = String::new();
+    for line in &lines[..kept] {
+        out.push_str(line);
+        out.push('\n');
+    }
     if dropped > 0 {
-        out.push_str(&format!("({dropped} more lines omitted)\n"));
+        out.push_str(&note(dropped));
     }
     out
+}
+
+/// The line that says how many were left out.
+fn note(dropped: usize) -> String {
+    format!("({dropped} more lines omitted)\n")
 }
 
 /// Shorten `text` to `max_bytes`, keeping the head and the tail.
@@ -179,10 +212,30 @@ mod tests {
 
     #[test]
     fn fit_lines_stops_at_the_byte_ceiling() {
-        let text = "aaaa\nbbbb\ncccc\n";
-        // Room for two 4-byte lines and their newlines, not a third.
-        let out = fit_lines(text, Budget::new(10, 100));
-        assert_eq!(out, "aaaa\nbbbb\n(1 more lines omitted)\n");
+        let line = "a".repeat(100);
+        let text = format!("{line}\n{line}\n{line}\n{line}\n");
+        // Three 101-byte lines would fit in 250, but the note does not fit beside them.
+        let out = fit_lines(&text, Budget::new(250, 100));
+        assert_eq!(out, format!("{line}\n{line}\n(2 more lines omitted)\n"));
+        assert!(out.len() <= 250);
+    }
+
+    #[test]
+    fn fit_lines_counts_the_note_against_the_byte_ceiling() {
+        let line = "a".repeat(100);
+        let text = format!("{line}\n{line}\n{line}\n{line}\n");
+        // Two lines fit in 210 and the note does not, so one line is given back to it.
+        let out = fit_lines(&text, Budget::new(210, 100));
+        assert_eq!(out, format!("{line}\n(3 more lines omitted)\n"));
+        assert!(out.len() <= 210);
+    }
+
+    #[test]
+    fn fit_lines_keeps_the_note_when_nothing_else_fits() {
+        // A ceiling too small for the note is the one case where the result is longer:
+        // saying what was dropped matters more than staying inside ten bytes.
+        let out = fit_lines("aaaa\nbbbb\ncccc\n", Budget::new(10, 100));
+        assert_eq!(out, "(3 more lines omitted)\n");
     }
 
     #[test]
@@ -196,6 +249,68 @@ mod tests {
     fn fit_lines_leaves_a_short_result_alone() {
         let text = "one\ntwo\n";
         assert_eq!(fit_lines(text, Budget::default()), text);
+    }
+
+    #[test]
+    fn fit_rows_reports_what_it_dropped() {
+        let fitted = fit_rows(vec![1, 2, 3, 4, 5], Budget::new(1_000, 2), |_| 0);
+        assert_eq!(fitted.kept, vec![1, 2]);
+        assert_eq!(fitted.dropped, 3);
+        assert!(!fitted.is_complete());
+    }
+
+    #[test]
+    fn fit_rows_counts_the_brackets_and_the_commas() {
+        // `[` + 4 + `,` + 4 + `]` is 11 bytes, which is exactly the ceiling.
+        let fitted = fit_rows(vec!["aaaa", "bbbb", "cccc"], Budget::new(11, 10), |row| {
+            row.len()
+        });
+        assert_eq!(fitted.kept, vec!["aaaa", "bbbb"]);
+        assert_eq!(fitted.dropped, 1);
+    }
+
+    #[test]
+    fn fit_rows_stops_at_the_byte_ceiling() {
+        let fitted = fit_rows(vec!["aaaa", "bbbb", "cccc"], Budget::new(10, 10), |row| {
+            row.len()
+        });
+        // One row is 6 bytes with its brackets; the second would make 11.
+        assert_eq!(fitted.kept, vec!["aaaa"]);
+        assert_eq!(fitted.dropped, 2);
+    }
+
+    #[test]
+    fn fit_rows_does_not_let_a_short_row_sneak_past_a_long_one() {
+        let fitted = fit_rows(
+            vec!["aaaaaaaaaaaaaaaaaaaa", "b"],
+            Budget::new(10, 10),
+            |row| row.len(),
+        );
+        assert!(fitted.kept.is_empty());
+        assert_eq!(fitted.dropped, 2);
+    }
+
+    #[test]
+    fn fit_rows_drops_a_row_it_cannot_measure() {
+        let fitted = fit_rows(vec!["a", "b"], Budget::new(1_000, 10), |row| {
+            if *row == "a" { usize::MAX } else { 1 }
+        });
+        assert!(fitted.kept.is_empty());
+        assert_eq!(fitted.dropped, 2);
+    }
+
+    #[test]
+    fn fit_rows_ignores_size_when_there_is_no_byte_ceiling() {
+        let fitted = fit_rows(vec![1, 2, 3], Budget::rows(2), |_| usize::MAX);
+        assert_eq!(fitted.kept, vec![1, 2]);
+        assert_eq!(fitted.dropped, 1);
+    }
+
+    #[test]
+    fn fit_rows_keeps_everything_that_fits() {
+        let fitted = fit_rows(vec!["a", "b"], Budget::new(100, 10), |row| row.len());
+        assert_eq!(fitted.kept, vec!["a", "b"]);
+        assert!(fitted.is_complete());
     }
 
     #[test]
@@ -231,13 +346,5 @@ mod tests {
         let out = truncate_middle(text, 14);
         assert!(out.is_char_boundary(out.len()));
         assert!(out.len() <= 14);
-    }
-
-    #[test]
-    fn fit_rows_reports_what_it_dropped() {
-        let fitted = fit_rows(vec![1, 2, 3, 4, 5], Budget::new(1_000, 2));
-        assert_eq!(fitted.kept, vec![1, 2]);
-        assert_eq!(fitted.dropped, 3);
-        assert!(!fitted.is_complete());
     }
 }

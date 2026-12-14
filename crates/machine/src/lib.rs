@@ -6,15 +6,27 @@
 //!
 //! Results are typed rather than text. A tool returns a struct, rmcp derives its JSON
 //! Schema, and the host can read the shape of the answer before it asks for one.
+//!
+//! Read-only is enforced rather than promised. This crate forbids `unsafe`, and
+//! `tests/read_only.rs` fails if a line appears that would spawn a process, write a file
+//! or open a socket.
+
+#![forbid(unsafe_code)]
 
 pub mod battery;
+pub mod cgroup;
 pub mod cpuinfo;
 pub mod cpustat;
 pub mod dmi;
+pub mod du;
+pub mod health;
 pub mod loadavg;
 pub mod meminfo;
 pub mod mounts;
+pub mod pressure;
 pub mod proc;
+pub mod process;
+pub mod schema;
 pub mod sockets;
 
 use std::collections::{HashMap, HashSet};
@@ -31,16 +43,24 @@ use rmcp::{
 use serde::Serialize;
 
 use crate::battery::Battery;
+use crate::cgroup::Cgroup;
 use crate::cpuinfo::CpuInfo;
 use crate::cpustat::{CpuRow, CpuTimes, CpuUsage};
 use crate::dmi::Dmi;
+use crate::du::Du;
+use crate::health::Health;
 use crate::loadavg::Load;
 use crate::meminfo::Memory;
 use crate::mounts::Mount;
+use crate::pressure::Stall;
 use crate::proc::Sample;
+use crate::process::ProcessDetail;
 use crate::sockets::Socket;
 
-/// Most bytes a `top_processes` answer may serialize to.
+/// Most bytes the rows of one answer may serialize to.
+///
+/// Every tool that returns rows keeps this and its own row ceiling. The fields around the
+/// rows are bounded and small, so the answer as a whole stays close to this.
 const MAX_BYTES: usize = 2_000;
 /// Most filesystems a `disk` answer may carry.
 const MAX_MOUNTS: usize = 20;
@@ -48,6 +68,9 @@ const MAX_MOUNTS: usize = 20;
 const MAX_SOCKETS: usize = 40;
 /// Most processors a `cpu_usage` answer may list separately.
 const MAX_CPU_ROWS: usize = 32;
+/// Most resources a `pressure` answer may carry. The kernel reports four at most, so
+/// this is here for the byte ceiling to have a row ceiling beside it rather than to bind.
+const MAX_STALLS: usize = 8;
 
 /// The server. It keeps the previous sample so a call can report a window rather than a
 /// lifetime total; that is the difference between a useful answer and a `ps` dump.
@@ -55,6 +78,8 @@ const MAX_CPU_ROWS: usize = 32;
 pub struct Machine {
     tool_router: ToolRouter<Self>,
     last: Arc<Mutex<Option<Sample>>>,
+    /// The recent samples `health` judges this machine against.
+    history: Arc<Mutex<health::History>>,
 }
 
 impl Default for Machine {
@@ -68,6 +93,7 @@ impl Machine {
         Self {
             tool_router: Self::tool_router(),
             last: Arc::new(Mutex::new(None)),
+            history: Arc::new(Mutex::new(health::History::default())),
         }
     }
 
@@ -201,6 +227,36 @@ pub struct CpuUsageArgs {
     pub per_cpu: Option<bool>,
 }
 
+/// The arguments to `cgroup`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct CgroupArgs {
+    #[schemars(description = "Process to report on. Defaults to this server's own.")]
+    pub pid: Option<u32>,
+}
+
+/// The arguments to `du`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct DuArgs {
+    #[schemars(description = "Directory to measure. Defaults to /.")]
+    pub path: Option<String>,
+    #[schemars(description = "How many children to return, 1 to 50. Defaults to 10.")]
+    pub limit: Option<usize>,
+}
+
+/// The arguments to `process`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ProcessArgs {
+    #[schemars(description = "The process to describe.")]
+    pub pid: u32,
+}
+
+/// The arguments to `health`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct HealthArgs {
+    #[schemars(description = "Report every area, not only what is wrong. Defaults to false.")]
+    pub verbose: Option<bool>,
+}
+
 /// The answer to `machine_info`.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct MachineInfo {
@@ -212,21 +268,7 @@ pub struct MachineInfo {
     pub dmi: Dmi,
 }
 
-/// One resource's stall figures, as `/proc/pressure/<resource>` reports them.
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
-pub struct Stall {
-    /// `cpu`, `memory` or `io`.
-    pub resource: String,
-    /// Share of the last ten seconds in which at least one task was stalled.
-    pub some_avg10: f64,
-    /// The same over the last minute.
-    pub some_avg60: f64,
-    /// Share of the last ten seconds in which every task was stalled. The kernel does
-    /// not report this for the CPU.
-    pub full_avg10: Option<f64>,
-}
-
-/// The answer `pressure` will return.
+/// The answer to `pressure`.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct Pressure {
     pub stalls: Vec<Stall>,
@@ -279,6 +321,13 @@ pub struct Thermal {
     pub omitted: usize,
 }
 
+/// What one row costs in bytes once serialized, which is what the byte ceiling counts.
+/// A row that cannot be measured is treated as one that cannot fit, so it is dropped
+/// rather than emitted at a size nobody knows.
+fn json_len<T: Serialize>(value: &T) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+}
+
 /// One decimal place is what a percentage needs to be read, and a third of the bytes of
 /// a full float.
 fn round1(value: f64) -> f64 {
@@ -304,6 +353,7 @@ impl Machine {
 previous call to this tool. The first call has no window and reports cumulative CPU time \
 instead. Rows are highest CPU first. Processes that used no CPU in the window are not \
 listed. Read-only: reads /proc and nothing else.",
+        output_schema = crate::schema::output_schema_for::<TopProcesses>(),
         annotations(
             title = "Top processes by CPU",
             read_only_hint = true,
@@ -378,13 +428,7 @@ listed. Read-only: reads /proc and nothing else.",
 
         // Row ceiling first, then the byte ceiling: a wide row must not be able to push
         // the answer past what the caller asked for.
-        let mut fitted = fit_rows(candidates, Budget::rows(limit));
-        while !fitted.kept.is_empty()
-            && serde_json::to_vec(&fitted.kept).map_or(0, |bytes| bytes.len()) > MAX_BYTES
-        {
-            fitted.kept.pop();
-            fitted.dropped += 1;
-        }
+        let fitted = fit_rows(candidates, Budget::new(MAX_BYTES, limit), json_len);
 
         Ok(Json(TopProcesses {
             window,
@@ -398,6 +442,7 @@ listed. Read-only: reads /proc and nothing else.",
         name = "memory",
         description = "How much memory this machine has and how much is available, in bytes, \
 including buffers, cache and swap. Read-only: reads /proc/meminfo and nothing else.",
+        output_schema = crate::schema::output_schema_for::<Memory>(),
         annotations(
             title = "Memory",
             read_only_hint = true,
@@ -420,6 +465,7 @@ including buffers, cache and swap. Read-only: reads /proc/meminfo and nothing el
         description = "The one, five and fifteen minute load averages, how many tasks are \
 running, how long the machine has been up, and how many CPUs the load is spread across. \
 Read-only: reads /proc/loadavg, /proc/uptime and /proc/stat.",
+        output_schema = crate::schema::output_schema_for::<Load>(),
         annotations(
             title = "Load and uptime",
             read_only_hint = true,
@@ -460,6 +506,7 @@ Read-only: reads /proc/loadavg, /proc/uptime and /proc/stat.",
         description = "The mounted filesystems that hold data, largest first, with how full \
 each one is. Filesystems that hold nothing, such as proc and tmpfs, are left out unless \
 asked for. Read-only: reads /proc/mounts and asks the kernel how full each mount is.",
+        output_schema = crate::schema::output_schema_for::<Disks>(),
         annotations(
             title = "Mounted filesystems",
             read_only_hint = true,
@@ -508,7 +555,7 @@ asked for. Read-only: reads /proc/mounts and asks the kernel how full each mount
         }
 
         mounts.sort_by_key(|mount| std::cmp::Reverse(mount.total_bytes.unwrap_or(0)));
-        let fitted = fit_rows(mounts, Budget::rows(MAX_MOUNTS));
+        let fitted = fit_rows(mounts, Budget::new(MAX_BYTES, MAX_MOUNTS), json_len);
 
         Ok(Json(Disks {
             mounts: fitted.kept,
@@ -521,6 +568,7 @@ asked for. Read-only: reads /proc/mounts and asks the kernel how full each mount
         description = "The sockets on this machine, lowest port first, with the process that \
 owns each one where it can be found. By default only sockets waiting for a connection, \
 plus every UDP socket. Read-only: reads /proc/net and /proc/<pid>/fd.",
+        output_schema = crate::schema::output_schema_for::<Sockets>(),
         annotations(
             title = "Sockets and their owners",
             read_only_hint = true,
@@ -585,7 +633,7 @@ plus every UDP socket. Read-only: reads /proc/net and /proc/<pid>/fd.",
                 .then(a.protocol.cmp(&b.protocol))
         });
 
-        let fitted = fit_rows(rows, Budget::rows(MAX_SOCKETS));
+        let fitted = fit_rows(rows, Budget::new(MAX_BYTES, MAX_SOCKETS), json_len);
         let untraced = fitted.kept.iter().filter(|row| row.pid.is_none()).count();
 
         Ok(Json(Sockets {
@@ -601,6 +649,7 @@ plus every UDP socket. Read-only: reads /proc/net and /proc/<pid>/fd.",
 processors and how many physical cores, the clock range and the cache size. Capability \
 flags are left out unless asked for, capped at 32, with the rest counted. Read-only: \
 reads /proc/cpuinfo and nothing else.",
+        output_schema = crate::schema::output_schema_for::<CpuInfo>(),
         annotations(
             title = "Processors",
             read_only_hint = true,
@@ -636,6 +685,7 @@ reads /proc/cpuinfo and nothing else.",
 measures itself, as a percentage of the time that passed, so the answer is a rate rather \
 than an average since boot. Every processor is listed busiest first by default. Read-only: \
 reads /proc/stat twice, once either side of the window.",
+        output_schema = crate::schema::output_schema_for::<CpuUsage>(),
         annotations(
             title = "CPU usage over a window",
             read_only_hint = true,
@@ -703,7 +753,7 @@ reads /proc/stat twice, once either side of the window.",
             rows.sort_by(|a, b| b.busy_pct.total_cmp(&a.busy_pct).then(a.cpu.cmp(&b.cpu)));
         }
 
-        let fitted = fit_rows(rows, Budget::rows(MAX_CPU_ROWS));
+        let fitted = fit_rows(rows, Budget::new(MAX_BYTES, MAX_CPU_ROWS), json_len);
 
         Ok(Json(CpuUsage {
             window_ms,
@@ -719,6 +769,7 @@ reads /proc/stat twice, once either side of the window.",
 much of its design capacity is left, which is what battery health means. An empty list \
 means the kernel exposes no battery, which is normal on a desktop. Read-only: reads \
 /sys/class/power_supply and nothing else.",
+        output_schema = crate::schema::output_schema_for::<Batteries>(),
         annotations(
             title = "Battery health",
             read_only_hint = true,
@@ -740,6 +791,7 @@ means the kernel exposes no battery, which is normal on a desktop. Read-only: re
 the firmware says about it — vendor, product, board, chassis and BIOS. Serial numbers, \
 UUIDs and the hostname are deliberately never read. Read-only: asks the kernel for its \
 release and reads /sys/devices/virtual/dmi/id.",
+        output_schema = crate::schema::output_schema_for::<MachineInfo>(),
         annotations(
             title = "Machine and firmware",
             read_only_hint = true,
@@ -756,22 +808,190 @@ release and reads /sys/devices/virtual/dmi/id.",
             dmi: dmi::read(),
         }))
     }
+
+    #[tool(
+        name = "pressure",
+        description = "How much of the last ten seconds and the last minute this machine \
+spent stalled waiting for CPU, memory, I/O or interrupts. This is what slow usually means \
+when the load is high and the processors are idle. Read-only: reads /proc/pressure.",
+        output_schema = crate::schema::output_schema_for::<Pressure>(),
+        annotations(
+            title = "Resource pressure",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn pressure(&self) -> Result<Json<Pressure>, ErrorData> {
+        let stalls = pressure::read_all().ok_or_else(|| {
+            ErrorData::internal_error(
+                "this kernel does not report pressure stall information; /proc/pressure is not there",
+                None,
+            )
+        })?;
+
+        let fitted = fit_rows(stalls, Budget::new(MAX_BYTES, MAX_STALLS), json_len);
+
+        Ok(Json(Pressure {
+            stalls: fitted.kept,
+            omitted: fitted.dropped,
+        }))
+    }
+
+    #[tool(
+        name = "cgroup",
+        description = "What the control group a process is in allows it: its CPU quota, how \
+often the kernel throttled it, its memory ceiling and use, and how many times the \
+out-of-memory killer fired. This is the usual answer to why a container is slow while the \
+machine looks idle. Read-only: reads /proc/<pid>/cgroup and /sys/fs/cgroup.",
+        output_schema = crate::schema::output_schema_for::<Cgroup>(),
+        annotations(
+            title = "Control group limits",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn cgroup(
+        &self,
+        Parameters(args): Parameters<CgroupArgs>,
+    ) -> Result<Json<Cgroup>, ErrorData> {
+        let pid = match args.pid {
+            Some(pid) => pid,
+            None => process::own_pid().ok_or_else(|| {
+                ErrorData::internal_error("could not read this process's own pid", None)
+            })?,
+        };
+
+        cgroup::read(pid).map(Json).ok_or_else(|| {
+            ErrorData::invalid_params(
+                format!("no process {pid} to read a control group from"),
+                None,
+            )
+        })
+    }
+
+    #[tool(
+        name = "du",
+        description = "What is taking the space under a directory: its children largest \
+first, with the space each has allocated. Use it when a filesystem is full and the question \
+is what filled it. The walk is bounded by entries and by time and says so when it stopped \
+early. Read-only: walks the tree without following symlinks.",
+        output_schema = crate::schema::output_schema_for::<Du>(),
+        annotations(
+            title = "Disk usage by directory",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    pub async fn du(&self, Parameters(args): Parameters<DuArgs>) -> Result<Json<Du>, ErrorData> {
+        let limit = args.limit.unwrap_or(10).clamp(1, 50);
+        let root = args.path.unwrap_or_else(|| "/".to_string());
+
+        let Du {
+            path,
+            total_bytes,
+            scanned,
+            truncated,
+            unreadable,
+            children,
+            ..
+        } = du::scan(std::path::Path::new(&root), du::deadline_from_now());
+
+        let fitted = fit_rows(children, Budget::new(MAX_BYTES, limit), json_len);
+
+        Ok(Json(Du {
+            path,
+            total_bytes,
+            scanned,
+            truncated,
+            unreadable,
+            children: fitted.kept,
+            omitted: fitted.dropped,
+        }))
+    }
+
+    #[tool(
+        name = "process",
+        description = "One process in detail: what state it is in, what the kernel says it is \
+blocked on, how many descriptors it holds against its limit, how much it has read and \
+written, and which control group it is in. The environment is never read. Read-only: \
+reads /proc/<pid>.",
+        output_schema = crate::schema::output_schema_for::<ProcessDetail>(),
+        annotations(
+            title = "One process in detail",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    pub async fn process(
+        &self,
+        Parameters(args): Parameters<ProcessArgs>,
+    ) -> Result<Json<ProcessDetail>, ErrorData> {
+        process::read(args.pid).map(Json).ok_or_else(|| {
+            ErrorData::invalid_params(format!("no process {} to read", args.pid), None)
+        })
+    }
+
+    #[tool(
+        name = "health",
+        description = "Whether anything is wrong with this machine, judged against what it is \
+usually like: load, CPU, memory, disk, resource pressure and control group limits joined \
+into one answer, worst first. An empty list means nothing is wrong. The first call has no \
+baseline to judge against. Read-only: reads /proc, /proc/pressure and /sys/fs/cgroup.",
+        output_schema = crate::schema::output_schema_for::<Health>(),
+        annotations(
+            title = "Machine health",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    pub async fn health(
+        &self,
+        Parameters(args): Parameters<HealthArgs>,
+    ) -> Result<Json<Health>, ErrorData> {
+        let verbose = args.verbose.unwrap_or(false);
+
+        // Sample, judge and store under one lock, for the same reason `swap_sample` does:
+        // two calls in flight at once must not each judge against a baseline the other is
+        // about to change.
+        let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        let current = health::sample(history.last());
+        let assessment = health::assess(&current, &history, verbose);
+        let baseline_samples = history.len();
+        let baseline_age_seconds = history.age_seconds(current.at);
+        history.push(current);
+        drop(history);
+
+        let fitted = fit_rows(
+            assessment.findings,
+            Budget::new(MAX_BYTES, health::MAX_FINDINGS),
+            json_len,
+        );
+
+        Ok(Json(Health {
+            status: assessment.status,
+            findings: fitted.kept,
+            checked: assessment.checked,
+            baseline_samples,
+            baseline_age_seconds,
+            omitted: fitted.dropped,
+        }))
+    }
 }
 
 /// Planned tools. The answer types are settled and the signatures will not change, but
 /// none of these is registered: a host must never be offered a tool that cannot answer.
 /// Implementing one means filling in the body and moving it under `#[tool_router]`.
 impl Machine {
-    /// How much of the last ten seconds and the last minute this machine spent stalled
-    /// waiting for a resource, which is what slow usually means when the load is high
-    /// and the processors are idle.
-    ///
-    /// Will read `/proc/pressure/{cpu,memory,io}`. The kernel reports no `full` line for
-    /// the CPU, so that field stays absent rather than becoming a zero.
-    pub async fn pressure(&self) -> Result<Json<Pressure>, ErrorData> {
-        Err(not_implemented("pressure"))
-    }
-
     /// Per-device block I/O, as a rate over the window since the previous call.
     ///
     /// Will read `/proc/diskstats`, whose counters are totals since boot, so the answer
@@ -803,9 +1023,10 @@ impl ServerHandler for Machine {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "What this machine is and is doing, read from /proc and /sys. Nine read-only \
-tools: top_processes, memory, load, disk, sockets, cpu_info, cpu_usage, batteries and \
-machine_info. No shell, no network, nothing written.",
+                "What this machine is and is doing, read from /proc and /sys. Fourteen \
+read-only tools: top_processes, memory, load, disk, sockets, cpu_info, cpu_usage, \
+batteries, machine_info, pressure, cgroup, du, process and health. No shell, no network, \
+nothing written.",
             )
     }
 }
