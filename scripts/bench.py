@@ -49,6 +49,14 @@ WORKLOAD = [
     # that spends five seconds a call measuring a truncation is not measuring anything.
     ("du", {"path": "/var"}, 3),
     ("health", {}, 200),
+    # The six added on the diagnostics branch. `holders` reads every descriptor on the
+    # machine and `changed` walks a tree, so both need few calls to be measured at all.
+    ("context", {}, 1000),
+    ("changed", {"path": "/etc"}, 20),
+    ("holders", {"path": "/etc/hostname"}, 20),
+    ("disk_io", {}, 1000),
+    ("thermal", {}, 1000),
+    ("netdev", {}, 1000),
 ]
 
 TICK = os.sysconf("SC_CLK_TCK")

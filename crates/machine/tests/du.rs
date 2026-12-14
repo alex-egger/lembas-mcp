@@ -7,7 +7,8 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 
-use lembas_machine::du::{deadline_from_now, scan};
+use lembas_machine::du::scan;
+use lembas_machine::walk::deadline_from_now;
 
 /// A fresh directory, emptied of anything a previous run left behind.
 fn tree(name: &str) -> PathBuf {
@@ -95,4 +96,22 @@ fn says_so_when_the_path_is_not_there() {
     assert_eq!(answer.unreadable, 1);
     assert!(answer.children.is_empty());
     assert_eq!(answer.total_bytes, 0);
+}
+
+#[test]
+fn every_child_is_measured_when_the_ceiling_is_reached() {
+    // A breadth first walk spends its budget across the children rather than on the
+    // first one, so a truncated answer still ranks them all.
+    let root = tree("lembas-du-fair");
+    for name in ["a", "b", "c"] {
+        fs::create_dir_all(root.join(name)).expect("creates a directory");
+        fs::write(root.join(name).join("file"), vec![0u8; 4096]).expect("writes a file");
+    }
+
+    let answer = scan(&root, deadline_from_now());
+
+    assert_eq!(answer.children.len(), 3);
+    assert!(answer.children.iter().all(|child| child.entries == 2));
+
+    let _ = fs::remove_dir_all(&root);
 }

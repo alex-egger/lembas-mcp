@@ -15,19 +15,26 @@
 
 pub mod battery;
 pub mod cgroup;
+pub mod changed;
+pub mod context;
 pub mod cpuinfo;
 pub mod cpustat;
+pub mod diskio;
 pub mod dmi;
 pub mod du;
 pub mod health;
+pub mod holders;
 pub mod loadavg;
 pub mod meminfo;
 pub mod mounts;
+pub mod netdev;
 pub mod pressure;
 pub mod proc;
 pub mod process;
 pub mod schema;
 pub mod sockets;
+pub mod thermal;
+pub mod walk;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -44,18 +51,24 @@ use serde::Serialize;
 
 use crate::battery::Battery;
 use crate::cgroup::Cgroup;
+use crate::changed::Changed;
+use crate::context::Context;
 use crate::cpuinfo::CpuInfo;
 use crate::cpustat::{CpuRow, CpuTimes, CpuUsage};
+use crate::diskio::DiskIo;
 use crate::dmi::Dmi;
 use crate::du::Du;
 use crate::health::Health;
+use crate::holders::Holders;
 use crate::loadavg::Load;
 use crate::meminfo::Memory;
 use crate::mounts::Mount;
+use crate::netdev::NetIo;
 use crate::pressure::Stall;
 use crate::proc::Sample;
 use crate::process::ProcessDetail;
 use crate::sockets::Socket;
+use crate::thermal::Thermal;
 
 /// Most bytes the rows of one answer may serialize to.
 ///
@@ -71,6 +84,12 @@ const MAX_CPU_ROWS: usize = 32;
 /// Most resources a `pressure` answer may carry. The kernel reports four at most, so
 /// this is here for the byte ceiling to have a row ceiling beside it rather than to bind.
 const MAX_STALLS: usize = 8;
+/// Most block devices a `disk_io` answer may carry.
+const MAX_DEVICES: usize = 16;
+/// Most sensors a `thermal` answer may carry.
+const MAX_ZONES: usize = 24;
+/// Most interfaces a `netdev` answer may carry.
+const MAX_INTERFACES: usize = 16;
 
 /// The server. It keeps the previous sample so a call can report a window rather than a
 /// lifetime total; that is the difference between a useful answer and a `ps` dump.
@@ -80,6 +99,10 @@ pub struct Machine {
     last: Arc<Mutex<Option<Sample>>>,
     /// The recent samples `health` judges this machine against.
     history: Arc<Mutex<health::History>>,
+    /// The previous reading of `/proc/diskstats`, so `disk_io` can report a window.
+    last_disk: Arc<Mutex<Option<diskio::Sample>>>,
+    /// The previous reading of `/proc/net/dev`, so `netdev` can report a window.
+    last_net: Arc<Mutex<Option<netdev::Sample>>>,
 }
 
 impl Default for Machine {
@@ -94,6 +117,8 @@ impl Machine {
             tool_router: Self::tool_router(),
             last: Arc::new(Mutex::new(None)),
             history: Arc::new(Mutex::new(health::History::default())),
+            last_disk: Arc::new(Mutex::new(None)),
+            last_net: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -107,6 +132,23 @@ impl Machine {
         let now = sample();
         let previous = guard.replace(now.clone());
         (now, previous)
+    }
+
+    /// Take a sample of something that may not be readable, and hand back the previous one.
+    ///
+    /// The same rule as `swap_sample`, and for the same reason: sampling happens inside
+    /// the lock, so two calls in flight at once cannot hand each other a sample from each
+    /// other's future. A sampler that cannot read leaves the last sample alone rather
+    /// than replacing it with an empty one, so a later call cannot be handed a window
+    /// measured against nothing.
+    fn swap_windowed<T: Clone>(
+        slot: &Mutex<Option<T>>,
+        sample: impl FnOnce() -> Option<T>,
+    ) -> Option<(T, Option<T>)> {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let now = sample()?;
+        let previous = guard.replace(now.clone());
+        Some((now, previous))
     }
 }
 
@@ -248,6 +290,10 @@ pub struct DuArgs {
 pub struct ProcessArgs {
     #[schemars(description = "The process to describe.")]
     pub pid: u32,
+    #[schemars(
+        description = "List the descriptors it holds, which costs a read per descriptor. Defaults to false."
+    )]
+    pub files: Option<bool>,
 }
 
 /// The arguments to `health`.
@@ -255,6 +301,28 @@ pub struct ProcessArgs {
 pub struct HealthArgs {
     #[schemars(description = "Report every area, not only what is wrong. Defaults to false.")]
     pub verbose: Option<bool>,
+}
+
+/// The arguments to `changed`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ChangedArgs {
+    #[schemars(description = "Directory to look under. Defaults to /etc.")]
+    pub path: Option<String>,
+    #[schemars(description = "How far back to look, in minutes, 1 to 43200. Defaults to 60.")]
+    pub within_minutes: Option<u64>,
+    #[schemars(description = "How many files to return, 1 to 50. Defaults to 10.")]
+    pub limit: Option<usize>,
+}
+
+/// The arguments to `holders`.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct HoldersArgs {
+    #[schemars(
+        description = "The path to ask about. It need not exist: a deleted file that is still held open is the usual reason to ask."
+    )]
+    pub path: String,
+    #[schemars(description = "How many holders to return, 1 to 50. Defaults to 10.")]
+    pub limit: Option<usize>,
 }
 
 /// The answer to `machine_info`.
@@ -273,51 +341,6 @@ pub struct MachineInfo {
 pub struct Pressure {
     pub stalls: Vec<Stall>,
     /// How many resources were left out to keep the answer small.
-    pub omitted: usize,
-}
-
-/// One block device's counters over the window.
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
-pub struct DeviceIo {
-    pub device: String,
-    pub reads: u64,
-    pub writes: u64,
-    pub read_bytes: u64,
-    pub written_bytes: u64,
-    /// Milliseconds this device spent doing I/O.
-    pub io_ms: u64,
-}
-
-/// The answer `disk_io` will return.
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
-pub struct DiskIo {
-    /// Seconds since the previous call. Null on the first call.
-    pub window_seconds: Option<f64>,
-    /// Busiest device first.
-    pub devices: Vec<DeviceIo>,
-    /// How many devices were left out to keep the answer small.
-    pub omitted: usize,
-}
-
-/// One thermal zone.
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
-pub struct ThermalZone {
-    /// The kernel's name for it, such as `thermal_zone0`.
-    pub name: String,
-    /// What it measures, where the firmware says, such as `x86_pkg_temp`.
-    pub kind: Option<String>,
-    /// Degrees Celsius.
-    pub celsius: f64,
-    /// Where the kernel starts throttling, where it says.
-    pub trip_celsius: Option<f64>,
-}
-
-/// The answer `thermal` will return.
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
-pub struct Thermal {
-    /// Hottest zone first.
-    pub zones: Vec<ThermalZone>,
-    /// How many zones were left out to keep the answer small.
     pub omitted: usize,
 }
 
@@ -524,35 +547,11 @@ asked for. Read-only: reads /proc/mounts and asks the kernel how full each mount
             ErrorData::internal_error(format!("could not read /proc/mounts: {e}"), None)
         })?;
 
-        let mut mounts = Vec::new();
-        for raw in mounts::parse(&text) {
-            if !include_pseudo && mounts::is_pseudo(&raw.fs_type) {
-                continue;
-            }
-            let (total_bytes, available_bytes, used_pct) = match mounts::usage(&raw.mount_point) {
-                Some((total, available)) => {
-                    let used = total.saturating_sub(available);
-                    (
-                        Some(total),
-                        Some(available),
-                        Some(if total == 0 {
-                            0.0
-                        } else {
-                            100.0 * used as f64 / total as f64
-                        }),
-                    )
-                }
-                None => (None, None, None),
-            };
-            mounts.push(Mount {
-                device: raw.device,
-                mount_point: raw.mount_point,
-                fs_type: raw.fs_type,
-                total_bytes,
-                available_bytes,
-                used_pct,
-            });
-        }
+        let mut mounts: Vec<Mount> = mounts::parse(&text)
+            .into_iter()
+            .filter(|raw| include_pseudo || !mounts::is_pseudo(&raw.fs_type))
+            .map(mounts::describe)
+            .collect();
 
         mounts.sort_by_key(|mount| std::cmp::Reverse(mount.total_bytes.unwrap_or(0)));
         let fitted = fit_rows(mounts, Budget::new(MAX_BYTES, MAX_MOUNTS), json_len);
@@ -900,7 +899,7 @@ early. Read-only: walks the tree without following symlinks.",
             unreadable,
             children,
             ..
-        } = du::scan(std::path::Path::new(&root), du::deadline_from_now());
+        } = du::scan(std::path::Path::new(&root), walk::deadline_from_now());
 
         let fitted = fit_rows(children, Budget::new(MAX_BYTES, limit), json_len);
 
@@ -934,9 +933,11 @@ reads /proc/<pid>.",
         &self,
         Parameters(args): Parameters<ProcessArgs>,
     ) -> Result<Json<ProcessDetail>, ErrorData> {
-        process::read(args.pid).map(Json).ok_or_else(|| {
-            ErrorData::invalid_params(format!("no process {} to read", args.pid), None)
-        })
+        process::read(args.pid, args.files.unwrap_or(false))
+            .map(Json)
+            .ok_or_else(|| {
+                ErrorData::invalid_params(format!("no process {} to read", args.pid), None)
+            })
     }
 
     #[tool(
@@ -986,32 +987,213 @@ baseline to judge against. Read-only: reads /proc, /proc/pressure and /sys/fs/cg
             omitted: fitted.dropped,
         }))
     }
-}
 
-/// Planned tools. The answer types are settled and the signatures will not change, but
-/// none of these is registered: a host must never be offered a tool that cannot answer.
-/// Implementing one means filling in the body and moving it under `#[tool_router]`.
-impl Machine {
-    /// Per-device block I/O, as a rate over the window since the previous call.
-    ///
-    /// Will read `/proc/diskstats`, whose counters are totals since boot, so the answer
-    /// will hold the previous sample the way `top_processes` does.
+    #[tool(
+        name = "context",
+        description = "What this process is running inside: whether a container, what the \
+first process is, how deep its pid namespace is, which namespaces differ from the first \
+process's, what seccomp and no_new_privs allow, the security label it carries, and the \
+filesystem and writability of the root. Read-only: reads /proc/self, /proc/1 and \
+/proc/mounts.",
+        output_schema = crate::schema::output_schema_for::<Context>(),
+        annotations(
+            title = "What this process runs inside",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn context(&self) -> Result<Json<Context>, ErrorData> {
+        Ok(Json(context::read()))
+    }
+
+    #[tool(
+        name = "changed",
+        description = "The files under a directory modified inside a window, newest first, \
+which is how a change that broke something is found. Defaults to /etc over the last hour. \
+The walk is bounded by entries and by time and says so when it stopped early. Read-only: \
+walks the tree without following symlinks.",
+        output_schema = crate::schema::output_schema_for::<Changed>(),
+        annotations(
+            title = "Recently modified files",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    pub async fn changed(
+        &self,
+        Parameters(args): Parameters<ChangedArgs>,
+    ) -> Result<Json<Changed>, ErrorData> {
+        let root = args.path.unwrap_or_else(|| "/etc".to_string());
+        let within_minutes = args.within_minutes.unwrap_or(60).clamp(1, 43_200);
+        let limit = args.limit.unwrap_or(10).clamp(1, 50);
+
+        let Changed {
+            path,
+            within_seconds,
+            scanned,
+            truncated,
+            unreadable,
+            files,
+            omitted,
+        } = changed::scan(
+            std::path::Path::new(&root),
+            std::time::Duration::from_secs(within_minutes * 60),
+            walk::deadline_from_now(),
+        );
+
+        let fitted = fit_rows(files, Budget::new(MAX_BYTES, limit), json_len);
+
+        Ok(Json(Changed {
+            path,
+            within_seconds,
+            scanned,
+            truncated,
+            unreadable,
+            files: fitted.kept,
+            omitted: omitted + fitted.dropped,
+        }))
+    }
+
+    #[tool(
+        name = "holders",
+        description = "Which processes hold a path open, and whether each descriptor was \
+opened for writing. This is what answers space that du cannot find and a file that will \
+not delete: a descriptor to a deleted file still holds its blocks. Descriptors only; a \
+file mapped and then closed is not reported. Read-only: reads /proc/<pid>/fd.",
+        output_schema = crate::schema::output_schema_for::<Holders>(),
+        annotations(
+            title = "Who holds a path open",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    pub async fn holders(
+        &self,
+        Parameters(args): Parameters<HoldersArgs>,
+    ) -> Result<Json<Holders>, ErrorData> {
+        let limit = args.limit.unwrap_or(10).clamp(1, 50);
+
+        let Holders {
+            path,
+            resolved,
+            holders,
+            scanned,
+            unreadable,
+            ..
+        } = crate::holders::find(&args.path);
+
+        let fitted = fit_rows(holders, Budget::new(MAX_BYTES, limit), json_len);
+
+        Ok(Json(Holders {
+            path,
+            resolved,
+            holders: fitted.kept,
+            scanned,
+            unreadable,
+            omitted: fitted.dropped,
+        }))
+    }
+
+    #[tool(
+        name = "disk_io",
+        description = "What each block device did over the window since the previous call: \
+reads, writes, bytes and the milliseconds it spent doing I/O. Partitions are left out where \
+their whole device is listed, because the device's counters already include them. The \
+first call has no window and reports since boot. Read-only: reads /proc/diskstats.",
+        output_schema = crate::schema::output_schema_for::<DiskIo>(),
+        annotations(
+            title = "Block device I/O over a window",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
     pub async fn disk_io(&self) -> Result<Json<DiskIo>, ErrorData> {
-        Err(not_implemented("disk_io"))
+        let (now, previous) = Self::swap_windowed(&self.last_disk, diskio::read).ok_or_else(|| {
+            ErrorData::internal_error(
+                "this kernel does not report block device counters; /proc/diskstats is not there",
+                None,
+            )
+        })?;
+
+        let rows = diskio::rows(&now, previous.as_ref());
+        let fitted = fit_rows(rows, Budget::new(MAX_BYTES, MAX_DEVICES), json_len);
+
+        Ok(Json(DiskIo {
+            window_seconds: previous
+                .map(|before| now.at.saturating_duration_since(before.at).as_secs_f64()),
+            devices: fitted.kept,
+            omitted: fitted.dropped,
+        }))
     }
 
-    /// What the thermal sensors say, hottest zone first.
-    ///
-    /// Will read `/sys/class/thermal` and `/sys/class/hwmon`.
+    #[tool(
+        name = "thermal",
+        description = "What the thermal sensors say, hottest first, with the threshold each \
+one declares where it says. The same sensor often appears in both /sys/class/thermal and \
+/sys/class/hwmon, so a row names the tree it came from. Read-only: reads \
+/sys/class/thermal and /sys/class/hwmon.",
+        output_schema = crate::schema::output_schema_for::<Thermal>(),
+        annotations(
+            title = "Thermal sensors",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
     pub async fn thermal(&self) -> Result<Json<Thermal>, ErrorData> {
-        Err(not_implemented("thermal"))
-    }
-}
+        let Thermal {
+            zones, unreadable, ..
+        } = thermal::read();
+        let fitted = fit_rows(zones, Budget::new(MAX_BYTES, MAX_ZONES), json_len);
 
-/// The error a planned tool returns. Nothing can call one yet; the error is here so that
-/// an implemented tool cannot quietly return an empty answer instead.
-fn not_implemented(name: &str) -> ErrorData {
-    ErrorData::internal_error(format!("{name} is planned but not implemented"), None)
+        Ok(Json(Thermal {
+            zones: fitted.kept,
+            unreadable,
+            omitted: fitted.dropped,
+        }))
+    }
+
+    #[tool(
+        name = "netdev",
+        description = "What each network interface moved over the window since the previous \
+call: bytes, packets, errors and drops, each way. Loopback is left out. The first call has \
+no window and reports since boot. Read-only: reads /proc/net/dev.",
+        output_schema = crate::schema::output_schema_for::<NetIo>(),
+        annotations(
+            title = "Network interface counters over a window",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    pub async fn netdev(&self) -> Result<Json<NetIo>, ErrorData> {
+        let (now, previous) = Self::swap_windowed(&self.last_net, netdev::read).ok_or_else(|| {
+            ErrorData::internal_error(
+                "this kernel does not report network interface counters; /proc/net/dev is not there",
+                None,
+            )
+        })?;
+
+        let rows = netdev::rows(&now, previous.as_ref());
+        let fitted = fit_rows(rows, Budget::new(MAX_BYTES, MAX_INTERFACES), json_len);
+
+        Ok(Json(NetIo {
+            window_seconds: previous
+                .map(|before| now.at.saturating_duration_since(before.at).as_secs_f64()),
+            interfaces: fitted.kept,
+            omitted: fitted.dropped,
+        }))
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -1023,10 +1205,19 @@ impl ServerHandler for Machine {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "What this machine is and is doing, read from /proc and /sys. Fourteen \
-read-only tools: top_processes, memory, load, disk, sockets, cpu_info, cpu_usage, \
-batteries, machine_info, pressure, cgroup, du, process and health. No shell, no network, \
-nothing written.",
+                "What this machine is and is doing, read from /proc and /sys. Twenty \
+read-only tools, no shell, no network, nothing written.\n\n\
+Start with `health` when something seems wrong: it joins load, CPU, memory, disk, \
+pressure and control group limits against what this machine usually does, and answers in \
+a few dozen bytes when nothing is. From there `pressure` says what slow means when the \
+processors are idle, `disk` then `du` says what filled a filesystem, `holders` finds the \
+space `du` cannot see, `process` and `top_processes` say who, `cgroup` says why a \
+container is slow while the machine is idle, `context` says what this process is confined \
+by, and `changed` says what was touched recently.\n\n\
+Every answer is budgeted and says what it left out: `omitted` counts the rows dropped to \
+keep it small, and `truncated` means a walk stopped at a ceiling, so its totals are a \
+floor. A windowed tool reports a null window on its first call, which means the figures \
+are since boot rather than over a window.",
             )
     }
 }

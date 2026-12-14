@@ -14,6 +14,14 @@ pub struct Memory {
     pub cached_bytes: u64,
     pub swap_total_bytes: u64,
     pub swap_free_bytes: u64,
+    /// What the kernel holds in slab, and how much of that it can give back. A machine
+    /// out of memory with a large slab is not leaking, it is caching.
+    pub slab_bytes: u64,
+    pub slab_reclaimable_bytes: u64,
+    /// Pages waiting to be written to disk, which is what an I/O stall looks like from
+    /// the memory side.
+    pub dirty_bytes: u64,
+    pub writeback_bytes: u64,
     /// Available as a share of total, as a percentage.
     pub available_pct: f64,
 }
@@ -47,6 +55,10 @@ pub fn parse(text: &str) -> Option<Memory> {
         cached_bytes: bytes("Cached"),
         swap_total_bytes: bytes("SwapTotal"),
         swap_free_bytes: bytes("SwapFree"),
+        slab_bytes: bytes("Slab"),
+        slab_reclaimable_bytes: bytes("SReclaimable"),
+        dirty_bytes: bytes("Dirty"),
+        writeback_bytes: bytes("Writeback"),
         available_pct: if total == 0 {
             0.0
         } else {
