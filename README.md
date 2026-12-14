@@ -241,9 +241,11 @@ claude mcp add --scope project machine -- "$PWD/target/release/lembas-machine"
 
 There's nothing else to install: no runtime, no dependency beyond the C library, no
 configuration file, no arguments. `rmcp` is pinned to `=3.11.0` so a build stays
-reproducible while the SDK moves. Every branch push builds both binaries and attaches them
-to the run; a tagged push also publishes a GitHub Release. See
-`.github/workflows/release.yml`.
+reproducible while the SDK moves. Every branch push builds `lembas-machine` for both
+`x86_64-unknown-linux-gnu` and `x86_64-unknown-linux-musl` and attaches the two binaries to
+the run; a tagged push also publishes them as a GitHub Release. The gnu one links libc,
+libm and libgcc_s; the musl one is statically linked and runs on a machine with no musl
+installed. See `.github/workflows/release.yml`.
 
 `scripts/bench.py` measures a built binary: size, startup, memory, CPU per call and
 answer size.
@@ -285,8 +287,6 @@ answer size.
   lives, isn't read: `/dev/kmsg` needs `CAP_SYSLOG` whatever its permissions say, so it
   would fail for most users. `cgroup` reports the OOM kill count for a container and
   `memory` for the whole machine, which covers the question most of the time.
-- The musl build in the release workflow is meant to be static, but no musl target has
-  ever been compiled, so that's unproven. The gnu build links libc, libm and libgcc_s.
 - `lembas-net` doesn't yet refuse loopback or private addresses, so a model can point it
   at anything the machine can reach. Treat it as a tool for hosts you'd let a person curl.
 - TLS is rustls on `ring`, which has no post-quantum support and is deprecated as a
