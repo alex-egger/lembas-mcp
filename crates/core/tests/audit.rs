@@ -58,3 +58,28 @@ fn a_directory_that_is_not_there_is_not_a_violation() {
     let _ = fs::remove_dir_all(&missing);
     assert!(audit::scan(&missing, &["std::process"]).is_empty());
 }
+
+#[test]
+fn a_crate_whose_src_is_clean_passes() {
+    let root = std::env::temp_dir().join("lembas-audit-crate-clean");
+    let _ = fs::remove_dir_all(&root);
+    write(&root.join("src"), "lib.rs", "fn one() {}\n");
+
+    audit::assert_src_is_clean(&root, &["std::process"]);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+#[should_panic(expected = "1 line(s) in src/ would break what this crate promises")]
+fn a_crate_whose_src_names_a_token_fails_and_says_how_many_lines() {
+    let root = std::env::temp_dir().join("lembas-audit-crate-dirty");
+    let _ = fs::remove_dir_all(&root);
+    write(
+        &root.join("src"),
+        "lib.rs",
+        "// Command::new is named here\n",
+    );
+
+    audit::assert_src_is_clean(&root, &["Command::new"]);
+}

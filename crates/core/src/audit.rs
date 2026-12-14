@@ -53,6 +53,25 @@ pub fn scan(dir: &Path, forbidden: &[&str]) -> Vec<Violation> {
     out
 }
 
+/// Scan this crate's `src/` and fail, listing every line that breaks a rule.
+///
+/// This is the whole of the read-only test each crate here runs, written once so the
+/// promise is kept the same way everywhere and a failure reads the same wherever it
+/// happens. `manifest_dir` is the caller's `env!("CARGO_MANIFEST_DIR")`, and the scan
+/// covers `src/` rather than the whole crate because the test that names the forbidden
+/// tokens would otherwise be a violation itself. That is also why the tokens are a
+/// parameter rather than a constant here: one written in this module would be found by
+/// the very scan it feeds.
+#[track_caller]
+pub fn assert_src_is_clean(manifest_dir: impl AsRef<Path>, forbidden: &[&str]) {
+    let violations = scan(&manifest_dir.as_ref().join("src"), forbidden);
+    assert!(
+        violations.is_empty(),
+        "{} line(s) in src/ would break what this crate promises:\n{violations:#?}",
+        violations.len()
+    );
+}
+
 /// Collect every `.rs` file under `dir`, depth first.
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
