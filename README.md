@@ -218,8 +218,8 @@ Work in progress. `lembas-machine` is the part that works.
 
 | crate | state | tests |
 | --- | --- | --- |
-| `lembas-core` | row and line ceilings, middle truncation, the audit | 23 |
-| `lembas-machine` | twenty tools over `/proc`, `/proc/net` and `/sys` | 179 |
+| `lembas-core` | row and line ceilings, middle truncation, the audit | 25 |
+| `lembas-machine` | twenty tools over `/proc`, `/proc/net` and `/sys` | 183 |
 | `lembas-data` | stubs for `profile`, `head` and `select`; no server yet | 1 |
 | `lembas-net` | `http_headers`, plus stubs for `dns`, `tls` and `rdap` | 1 |
 
